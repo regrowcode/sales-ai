@@ -18,8 +18,8 @@ Flujo por ticket: /plan → aprobación técnica → /design y aprobación visua
 Next.js App Router, TypeScript estricto, pnpm, Tailwind y shadcn/ui. AWS Amplify Gen 3 (preferencia a validar), PostgreSQL, Lambda y EventBridge Scheduler. OpenAI API mediante interfaz de proveedor; una API de búsqueda autorizada. Sin Step Functions, SQS, microservicios ni multi-tenancy completo en el MVP.
 No confundir las suscripciones de programación con el consumo facturable de la API en producción.
 
-## Comandos esperados (pendientes de implementar)
-`pnpm dev`, `pnpm lint`, `pnpm typecheck`, `pnpm test`, `pnpm test:integration`, `pnpm build`. El primer ticket debe configurar estos scripts reales, fijar versiones y actualizar este archivo. No declarar que se ejecutaron antes de existir. Tests de integración locales o aislados; no gastar créditos de proveedores por defecto.
+## Comandos (implementados en REG-47)
+`pnpm dev`, `pnpm lint`, `pnpm typecheck`, `pnpm test`, `pnpm test:integration`, `pnpm build`. Versiones exactas fijadas en `package.json` (Node 24.24.0, pnpm 12.29.0, dependencias sin rangos) y lockfile versionado. `dev` y `start` solo en loopback. Tests de integración locales o aislados; no gastar créditos de proveedores por defecto.
 
 ## Reglas de implementación
 - TypeScript estricto; validar entradas y salidas de IA; separar dominio, adaptadores y UI.

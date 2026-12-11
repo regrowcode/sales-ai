@@ -9,3 +9,14 @@ dist/
 *.key
 .DS_Store
 *.log
+
+# Herramientas y artefactos de build/test
+*.tsbuildinfo
+.eslintcache
+test-results/
+.vite/
+out/
+.pnpm-store/
+
+# Generado y gestionado por Next.js (no editar a mano)
+next-env.d.ts
