@@ -38,13 +38,11 @@ pnpm build
 ```
 Los tests de integración son locales y aislados; no consumen créditos de proveedores.
 
-## Planificación inicial (referencia histórica)
-2. Abrir `opencode` desde esta raíz y seleccionar el agente global `orchestrator`.
-3. Usar el prompt de `docs/KICKOFF.md`. Revisar la propuesta antes de crear tickets en Linear.
-4. Con los IDs reales de Linear, ejecutar `/plan <ID>` para la historia de fundación.
+## Backlog y trabajo
+Abrir `opencode` desde esta raíz y usar los agentes globales existentes (Modo A). El backlog vive en Linear (proyecto `P-REG-5`, historias `REG-46` a `REG-53`); `docs/BACKLOG.md` conserva los alias S0–S7. Para el spike técnico inicial se ejecutó `/plan REG-46`.
 
 Se conserva la configuración global existente (agentes, comandos, Linear y Figma). No hay configuración local que los sustituya.
 
 Documentación: [PRD](docs/PRD.md) · [Arquitectura](docs/ARCHITECTURE.md) · [Backlog](docs/BACKLOG.md) · [Kickoff](docs/KICKOFF.md).
 
-No se han creado recursos AWS, tickets Linear ni repositorio remoto. No se necesitan claves para esta fase.
+No se han creado recursos AWS ni repositorio remoto. No se necesitan claves para esta fase.
