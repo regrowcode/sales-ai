@@ -10,5 +10,8 @@ export default defineConfig({
   test: {
     environment: "node",
     include: ["src/**/*.test.ts"],
+    // Los tests de integración requieren el stack local de Amplify y se
+    // ejecutan aparte (vitest.integration.config.mts / pnpm test:integration:db).
+    exclude: ["**/*.integration.test.ts"],
   },
 });

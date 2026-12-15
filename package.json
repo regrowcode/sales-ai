@@ -16,9 +16,16 @@
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "test:watch": "vitest",
-    "test:integration": "node scripts/integration.mjs"
+    "test:integration": "node scripts/integration.mjs",
+    "test:integration:db": "vitest run --config vitest.integration.config.mts",
+    "test:harness": "node --test scripts/lib/",
+    "db:setup": "node scripts/db-harness.mjs setup",
+    "db:teardown": "node scripts/db-harness.mjs teardown"
   },
   "dependencies": {
+    "@aws-amplifygen3/auth-js": "1.0.0",
+    "@aws-amplifygen3/backend-client-js": "1.0.0",
+    "@aws-amplifygen3/postgrest-js": "1.0.0",
     "next": "16.5.1",
     "react": "19.3.1",
     "react-dom": "19.3.1"

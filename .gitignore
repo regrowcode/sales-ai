@@ -20,3 +20,8 @@ out/
 
 # Generado y gestionado por Next.js (no editar a mano)
 next-env.d.ts
+/.amplify/
+
+.secrets/
+/amplify.local.json
+/.test-stack/

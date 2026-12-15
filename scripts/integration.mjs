@@ -6,13 +6,17 @@
  * verifica GET / → 200 con texto estático y GET /ruta-desconocida → 404,
  * con plazos máximos y limpieza garantizada del proceso.
  *
+ * Diagnósticos SANEADOS: stdout/stderr de los hijos (build y servidor) se
+ * DESCARTAN en origen; nunca se imprimen, ni en éxito ni en fallo. Solo se
+ * reportan literales propios, códigos de salida numéricos y categorías.
+ *
  * Uso: pnpm test:integration            (reutiliza el build si existe)
  *      pnpm test:integration --rebuild  (fuerza `next build`)
  */
 import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import net from "node:net";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
@@ -32,35 +36,42 @@ function fail(message) {
   throw new Error(message);
 }
 
+/**
+ * Cableado de PRODUCCIÓN de los hijos del smoke (build y servidor): AMBOS
+ * canales se descartan EN ORIGEN (stdout/stderr solo servirían de log crudo,
+ * ni siquiera con permisos restrictivos) y no se crea fichero alguno. El
+ * diagnóstico propio es CERRADO (literales + código de salida). Exportado
+ * para su prueba con hijos inocuos usando ESTE cableado exacto.
+ */
+export function spawnDiscarded(command, args, { detached = false } = {}) {
+  const child = spawn(command, args, {
+    cwd: root,
+    env: { ...process.env, NODE_ENV: "production" },
+    stdio: ["ignore", "ignore", "ignore"],
+    ...(detached ? { detached: true } : {}),
+  });
+  if (detached) child.unref();
+  return child;
+}
+
 function runBin(args, { timeoutMs, label }) {
   return new Promise((resolve, reject) => {
-    const child = spawn(process.execPath, [nextBin, ...args], {
-      cwd: root,
-      env: { ...process.env, NODE_ENV: "production" },
-      stdio: ["ignore", "pipe", "pipe"],
-    });
-    let out = "";
-    let err = "";
-    child.stdout.on("data", (chunk) => (out += chunk));
-    child.stderr.on("data", (chunk) => (err += chunk));
+    const child = spawnDiscarded(process.execPath, [nextBin, ...args]);
     const timer = setTimeout(() => {
       child.kill("SIGTERM");
       reject(new Error(`${label}: plazo de ${timeoutMs}ms superado`));
     }, timeoutMs);
-    child.on("error", (e) => {
+    child.on("error", () => {
       clearTimeout(timer);
-      reject(e);
+      // Diagnóstico cerrado: nunca el error crudo del hijo.
+      reject(new Error(`${label}: no se pudo ejecutar`));
     });
     child.on("close", (code) => {
       clearTimeout(timer);
       if (code === 0) {
-        resolve({ out, err });
+        resolve();
       } else {
-        reject(
-          new Error(
-            `${label} terminó con código ${code}\nSTDERR:\n${err}\nSTDOUT:\n${out}`,
-          ),
-        );
+        reject(new Error(`${label} terminó con código ${code}`));
       }
     });
   });
@@ -141,20 +152,13 @@ async function main() {
 
   const port = await getFreePort();
   console.log(`[integration] iniciando servidor en 127.0.0.1:${port}…`);
-  const server = spawn(
+  // Canales del servidor DESCARTADOS en origen: la disponibilidad se acredita
+  // con las peticiones HTTP reales, nunca con su salida (ni en fallo).
+  const server = spawnDiscarded(
     process.execPath,
     [nextBin, "start", "-H", "127.0.0.1", "-p", String(port)],
-    {
-      cwd: root,
-      env: { ...process.env, NODE_ENV: "production" },
-      stdio: ["ignore", "pipe", "pipe"],
-      detached: true,
-    },
+    { detached: true },
   );
-  let out = "";
-  let err = "";
-  server.stdout.on("data", (chunk) => (out += chunk));
-  server.stderr.on("data", (chunk) => (err += chunk));
 
   let exitCode = 1;
   try {
@@ -183,34 +187,33 @@ async function main() {
 
     exitCode = 0;
     console.log("[integration] PASS: 200 texto y 404 verificados contra el build real.");
-  } catch (e) {
-    if (out || err) {
-      console.error("[integration] salida del servidor:\nSTDOUT:\n" + out + "\nSTDERR:\n" + err);
-    }
-    throw e;
   } finally {
     await shutdown(server);
   }
   return exitCode;
 }
 
-const watchdog = setTimeout(() => {
-  console.error(
-    `[integration] FAIL: plazo global de ${GLOBAL_DEADLINE_MS}ms superado`,
-  );
-  process.exit(124);
-}, GLOBAL_DEADLINE_MS);
+const isMain =
+  process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href;
 
-main()
-  .then((code) => {
-    clearTimeout(watchdog);
-    process.exit(code);
-  })
-  .catch((e) => {
-    clearTimeout(watchdog);
-    console.error(`\n[integration] FAIL: ${e?.message ?? e}`);
-    if (process.env.DEBUG_INTEGRATION && e?.stack) {
-      console.error(e.stack);
-    }
-    process.exit(1);
-  });
+if (isMain) {
+  const watchdog = setTimeout(() => {
+    console.error(
+      `[integration] FAIL: plazo global de ${GLOBAL_DEADLINE_MS}ms superado`,
+    );
+    process.exit(124);
+  }, GLOBAL_DEADLINE_MS);
+
+  main()
+    .then((code) => {
+      clearTimeout(watchdog);
+      process.exit(code);
+    })
+    .catch((e) => {
+      // Solo literales controlados propios (fail/runBin); sin salida cruda
+      // del hijo ni stack traces.
+      clearTimeout(watchdog);
+      console.error(`\n[integration] FAIL: ${e?.message ?? e}`);
+      process.exit(1);
+    });
+}

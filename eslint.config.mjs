@@ -23,5 +23,7 @@ export default defineConfig([
     "build/**",
     "coverage/**",
     "next-env.d.ts",
+    // Generado por `aws amplifygen3 local gen-types`; no se edita a mano.
+    "src/lib/data/database.types.ts",
   ]),
 ]);
