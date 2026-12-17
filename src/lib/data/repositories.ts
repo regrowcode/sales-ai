@@ -19,9 +19,10 @@ import type {
   RunStatus,
 } from "@/lib/domain/types";
 import { validateEvidenceIds, validateIdempotencyKey } from "@/lib/domain/validation";
-import type { Database } from "./database.types";
+import type { Database, Json } from "./database.types";
 import type { DataClient } from "./client";
-import { ConflictError, ForbiddenError, NotFoundError, toDomainError } from "./errors";
+import { ConflictError, ForbiddenError, NotFoundError, RateLimitedError, toDomainError } from "./errors";
+import { signHunterRequest } from "./hunter-authority";
 
 type DbTables = Database["public"]["Tables"];
 
@@ -155,6 +156,7 @@ export class Repositories {
   constructor(
     private readonly db: DataClient,
     readonly organizationId: string,
+    private readonly sessionUserId?: string,
   ) {}
 
   // -- organization ---------------------------------------------------------
@@ -288,6 +290,52 @@ export class Repositories {
       p_campaign_id: campaignId,
       p_idempotency_key: key,
     });
+    if (error) throw toDomainError(error);
+    return mapRun(requireOne(data as RunRow | null, "run"));
+  }
+
+  /** Auth, idempotency, quota and global claim in the same transaction. */
+  async startHunter(campaignId: string, idempotencyKey: string, claimToken: string): Promise<
+    { run: Run; query: string; maxResults: number } | { run: Run; query: null; maxResults: null }
+  > {
+    const organizationId = this.organizationId.toLowerCase();
+    const campaign = campaignId.toLowerCase();
+    const token = claimToken.toLowerCase();
+    const key = validateIdempotencyKey(idempotencyKey);
+    const { data, error } = await this.db.rpc("start_hunter", {
+      p_organization_id: organizationId,
+      p_campaign_id: campaign,
+      p_idempotency_key: key,
+      p_claim_token: token,
+      ...signHunterRequest(this.sessionUserId, ["start", organizationId, campaign, token, key]),
+    }).abortSignal(AbortSignal.timeout(5_000));
+    if (error) throw toDomainError(error);
+    const claim = requireOne(data as (
+      { run: RunRow; query: string; maxResults: number } |
+      { run: RunRow; query: null; maxResults: null } |
+      { quotaExhausted: true } | { legacyKeyConflict: true }
+    ) | null, "run");
+    if ("quotaExhausted" in claim) throw new RateLimitedError();
+    if ("legacyKeyConflict" in claim) {
+      throw new ConflictError("la clave de idempotencia pertenece a una ejecución ajena a Hunter");
+    }
+    return { ...claim, run: mapRun(claim.run) };
+  }
+
+  /** One scoped batch using the private claim: dedup, evidence, terminal state. */
+  async finishHunter(runId: string, claimToken: string, results: Json[], errorCode: string | null): Promise<Run> {
+    const organizationId = this.organizationId.toLowerCase();
+    const run = runId.toLowerCase();
+    const token = claimToken.toLowerCase();
+    const payload = JSON.stringify(results);
+    const { data, error } = await this.db.rpc("finish_hunter", {
+      p_organization_id: organizationId,
+      p_run_id: run,
+      p_claim_token: token,
+      p_results: payload,
+      p_error_code: errorCode,
+      ...signHunterRequest(this.sessionUserId, ["finish", organizationId, run, token, errorCode ?? "-", payload]),
+    }).abortSignal(AbortSignal.timeout(5_000));
     if (error) throw toDomainError(error);
     return mapRun(requireOne(data as RunRow | null, "run"));
   }

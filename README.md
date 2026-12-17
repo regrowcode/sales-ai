@@ -8,6 +8,17 @@ Bootstrap (REG-47) + persistencia y acceso privado (REG-48): aplicación Next.js
 - Node.js **24.24.0** (LTS "Krypton"), parche exacto fijado en `package.json`, `.nvmrc` y `.node-version`.
 - pnpm **12.29.0**, fijada en `packageManager` y `engines`. Sin instalaciones globales: usa `corepack` (incluido en Node) o tu gestor de versiones de Node.
 
+## Toolchain local aislado (Node 24.24.0)
+En este entorno Node 24.24.0 está instalado de forma aislada y reutilizable en `~/.nvm/versions/node/v24.24.0` (extraído del tarball oficial `node-v24.24.0-linux-x64.tar.xz` de `nodejs.org`, con SHA-256 `e18f625c59096773a08eabc889e41a9b44a265478ca3ad36441b66f8216dde17` verificado contra `SHASUMS256.txt`; la firma GPG no se comprobó porque no había clave pública confiable en el keyring local).
+
+Para activarlo en una sesión sin cambios globales:
+```bash
+export PATH="$HOME/.nvm/versions/node/v24.24.0/bin:$PATH"
+node -v            # v24.24.0
+pnpm -v            # 12.29.0 (binario local existente; sin descargas adicionales)
+pnpm exec node -v  # v24.24.0
+```
+
 ## Arranque
 ```bash
 corepack enable
@@ -65,6 +76,20 @@ pnpm db:teardown                          # destruye SOLO el stack del nonce (o:
 - **Historial antes de migrar**: el script existente **no cubre** `run` ni membresías, y se **descarta** hacer `COPY`/`INSERT` de `run` contra los triggers activos (el contrato impone id/timestamps del sistema y append-only: la carga directa viola o es rechazada por el propio contrato). Método compatible, documentado y **no automatizado**: realizar una **copia física consistente y autorizada** de la instancia PostgreSQL **completa** del stack propio (p. ej. con el contenedor propio detenido, copia de su volumen de datos) y restaurarla de forma **aislada en una instancia vacía con una versión compatible de PostgreSQL**. La copia física contiene datos de auth: se mantiene privada y efímera (solo instancias propias, destinos 0600) y **no se confunde** con el dump sintético del ensayo (que nunca incluye auth). Antes de migrar, verificar el historial restaurado por **IDs, estados, resultados, timestamps, vínculos y conteos**; **abortar si no hay copia verificada**. Nunca desactivar triggers ni RLS en un stack compartido. Este procedimiento es un requisito documentado: **no se ha ejecutado**, no sustituye a una copia de seguridad real (no existe) ni implica despliegue autorizado (no lo hay).
 
 Ver `.env.example` para las variables (URL y clave publicable; sin credenciales).
+
+## Hunter local — REG-49
+
+`runProspectSearch` es una operación síncrona de servidor. Recibe un repositorio acotado a la organización y al `userId` de la sesión verificada (tercer argumento de `Repositories`). Solo existe `FakeSearchProvider`: devuelve una muestra determinista de dominios `.hunter.example` y evidencia ficticia de tipo `fact`, nunca oportunidades verificadas ni señales de intención. No hay endpoint de búsqueda, selector ni configuración para habilitar fuentes externas.
+
+- El claim de PostgreSQL valida membresía y campaña habilitada, resuelve la clave idempotente por organización y reserva **2 consultas por ejecución y 10 al día globales (UTC)**, incluso si fallan o no usan el reintento. Solo hay replay si existe reserva Hunter (aunque esté en `running` o la cuota se haya agotado); una clave REG-48 da conflicto. El índice de REG-48 mantiene una sola ejecución activa globalmente.
+- Hasta 20 resultados, 32 KiB de campos devueltos y un plazo de 2 segundos compartido entre el intento inicial y el único reintento (solo para error transitorio). El fake nunca hace HTTP. Fuera de la llamada al fake, el guardado en lote preserva la unicidad `(organization_id, normalized_domain)`, añade URL/fecha/extracto y cierra el run en la misma transacción.
+- No se amplían los privilegios del cliente ni se usa `service_role`. Además de la membresía, cada RPC exige HMAC-SHA256 de vigencia corta ligado a identidad JWT, operación, organización y argumentos exactos. El cierre requiere el token opaco del claim y la base vuelve a validar el máximo fijado en la reserva y las fechas de evidencia. RLS conserva la lectura por organización y bloquea el cierre de un run Hunter a través de las actualizaciones de REG-48. Esto no cambia los permisos generales de REG-48 sobre sus propias tablas.
+- **Autoridad de servidor:** la migración no contiene ni genera una clave. En un stack autorizado, un operador de base provisiona 32 bytes aleatorios en la fila única de `hunter_private.authority.mac_key` mediante un canal administrativo privado, con parámetros binarios y sin registrar valores. El servidor recibe el mismo material en hexadecimal en `HUNTER_RPC_KEY`, nunca en variables públicas, el navegador o logs. La app no tiene permisos para consultar ni cambiar esa fila. Sin provisionamiento queda deshabilitada; no se habilitó ningún entorno. Para rotar, suspender llamadas, actualizar ambas copias y reanudar; las pruebas firmadas con la clave anterior dejan de funcionar.
+- **Custodia y restore:** excluir `hunter_private.authority` de exportaciones lógicas ordinarias. Una copia física completa sí incluye la clave y debe cifrarse, custodiarse con acceso restringido y no copiarse a artefactos de CI ni compartirse en logs. Para restaurar en **otro stack**, mantenerlo aislado y con Hunter deshabilitado, reemplazar la clave heredada por una aleatoria distinta usando el canal administrativo, y configurar solo esa nueva clave en el servidor de destino antes de habilitar el acceso. No portar `HUNTER_RPC_KEY` del origen ni modificar las reservas o el historial para rotar la clave.
+- Solo los claims **Hunter** tienen vencimiento de **30 segundos**. Un inicio autorizado recupera claims Hunter vencidos; un replay solo puede recuperar su propio claim vencido y no reabre un estado terminal. Hunter nunca cambia ejecuciones REG-48: tanto `queued` como `running` conservan su estado y bloquean un nuevo claim con conflicto, sin importar su antigüedad. Para desactivar, volver al código anterior y conservar esquema, historial y reservas; no revertir datos por SQL destructivo.
+- La política HTTP se prueba con dobles offline: verifica esquema, DNS/IP público, pin de conexión y peer, redirecciones y límites de bytes/solicitudes. Usa un plazo propio de hasta 2 segundos compartido entre DNS, redirecciones y cuerpo, y cancela cuerpos que lleguen tarde. No tiene adaptador DNS/HTTP real ni se conecta al fake. Antes de habilitar cualquier fuente se necesitan autorización y licencia por escrito, transporte real con validación del pin/TLS y pruebas controladas de red; estas pruebas offline no demuestran esas garantías en red.
+
+La prueba de integración REG-49 usa el stack local existente (`pnpm db:setup` + `pnpm test:integration:db`). Requiere un stack de prueba propio y nuevo: carga una clave efímera no reutilizable, consume el presupuesto diario sintético y comprueba, tras más de 30 segundos reales, que un `queued` legado sigue intacto y que un claim Hunter vencido se recupera.
 
 ## Auth y sesiones: local vs AWS — REG-52
 Documentado exclusivamente a partir de las fuentes oficiales de AWS Amplify: [Local auth and emails](https://docs.aws.amazon.com/amplify/latest/userguide/backend-local-auth.html) y [User sessions](https://docs.aws.amazon.com/amplify/latest/userguide/backend-auth-sessions.html).

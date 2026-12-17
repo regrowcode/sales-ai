@@ -11,9 +11,10 @@
 import { execFileSync, spawn } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { randomBytes, randomUUID } from "node:crypto";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import type { Run } from "@/lib/domain/types";
-import { ConflictError, DomainError, ForbiddenError, NotFoundError } from "@/lib/data/errors";
+import { ConflictError, DomainError, ForbiddenError, NotFoundError, RateLimitedError } from "@/lib/data/errors";
 import { ValidationError } from "@/lib/domain/validation";
 import {
   createAnonDataClient,
@@ -28,6 +29,9 @@ import {
   signInWithPassword,
 } from "@/lib/auth/session";
 import { generateIdempotencyKey } from "@/lib/domain/idempotency";
+import { runProspectSearch } from "@/lib/hunter/run-prospect-search";
+import { FakeSearchProvider, TransientSearchError } from "@/lib/hunter/search-provider";
+import { signHunterRequest } from "@/lib/data/hunter-authority";
 
 // --- Configuración del stack (propiedad del harness; identidad verificable) --
 // `loadOwnedStack()` descubre el estado propio (`stack-<nonce>.json`), ejecuta
@@ -77,7 +81,7 @@ async function setupUser(email: string): Promise<UserContext> {
   const { token, userId } = await signIn(email);
   const db = createUserDataClient(config, token);
   const { organizationId } = await resolveOrganization(db, userId);
-  const repos = new Repositories(db, organizationId);
+  const repos = new Repositories(db, organizationId, userId);
   const campaigns = await repos.listCampaigns({ limit: 1 });
   if (campaigns.length === 0) {
     throw new Error("setup incompleto (sin campañas). Ejecuta: pnpm db:setup");
@@ -299,6 +303,261 @@ describe("REG-48 · persistencia y acceso privado (stack local real)", () => {
   // -------------------------------------------------------------------------
   // 3. Máquina de estados + contrato de escritura (append-only)
   // -------------------------------------------------------------------------
+  it("REG-49: claim atómico, aislamiento, evidencia, fallos y cuota global", async () => {
+    // Only the explicitly-owned integration stack, never an existing shared DB.
+    // COPY data goes over stdin, not argv, SQL statement text, stdout or logs.
+    const localKey = randomBytes(32).toString("hex");
+    // Inspect effective ACLs without assuming amplify_admin can SET ROLE.
+    // The exact two rows also require both roles, the schema and the table
+    // to exist; an empty result or connection error cannot prove denial.
+    const checkAuthorityAcl = `
+      SELECT r.rolname,
+             has_schema_privilege(r.oid, n.oid, 'USAGE'),
+             has_schema_privilege(r.oid, n.oid, 'CREATE'),
+             has_table_privilege(r.oid, c.oid, 'SELECT'),
+             has_table_privilege(r.oid, c.oid, 'INSERT'),
+             has_table_privilege(r.oid, c.oid, 'UPDATE'),
+             has_table_privilege(r.oid, c.oid, 'DELETE'),
+             has_any_column_privilege(r.oid, c.oid, 'SELECT'),
+             has_any_column_privilege(r.oid, c.oid, 'INSERT'),
+             has_any_column_privilege(r.oid, c.oid, 'UPDATE')
+        FROM pg_catalog.pg_class c
+        JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+        CROSS JOIN pg_catalog.pg_roles r
+       WHERE n.nspname = 'hunter_private' AND c.relname = 'authority' AND c.relkind = 'r'
+         AND r.rolname IN ('anon', 'authenticated')
+       ORDER BY r.rolname;
+    `;
+    const authorityAcl = execFileSync("docker", [
+      "exec", "-i", ownedStackContainer(state), "psql", "-X", "-qAt", "-v", "ON_ERROR_STOP=1",
+      "-U", "amplify_admin", "-d", "amplify",
+    ], {
+      input: `COPY hunter_private.authority (mac_key) FROM STDIN;\n\\\\x${localKey}\n\\.\n${checkAuthorityAcl}`,
+      encoding: "utf8",
+      stdio: ["pipe", "pipe", "ignore"],
+      timeout: 5_000,
+    });
+    expect(authorityAcl.trim().split("\n")).toEqual([
+      "anon|f|f|f|f|f|f|f|f|f",
+      "authenticated|f|f|f|f|f|f|f|f|f",
+    ]);
+    const campaign = (repos: Repositories, enabled: boolean, maxResults = 20) => repos.createCampaign({
+      name: "Campaña Hunter ficticia", sector: "software", market: "ES",
+      query: "solo fixtures", maxResults, enabled,
+    });
+    const [a, b, disabled] = await Promise.all([
+      campaign(ownerA.repos, true, 1000), campaign(ownerB.repos, true, 1), campaign(ownerA.repos, false),
+    ]);
+    const args = (campaignId: string) => ({ campaignId, idempotencyKey: generateIdempotencyKey("hunter") });
+    const first = args(a.id);
+    const originalSearch = FakeSearchProvider.prototype.search;
+    const search = vi.spyOn(FakeSearchProvider.prototype, "search");
+    vi.stubEnv("HUNTER_RPC_KEY", localKey);
+    try {
+      const attemptedClaim = {
+        p_organization_id: ownerA.orgId, p_campaign_id: a.id, p_idempotency_key: first.idempotencyKey,
+        p_claim_token: randomUUID(), p_expires: Math.floor(Date.now() / 1000) + 30, p_mac: "0".repeat(64),
+      };
+      const directStart = await ownerA.db.rpc("start_hunter", attemptedClaim);
+      expect(directStart.error?.code).toBe("42501");
+      const signedStart = signHunterRequest(ownerA.userId, [
+        "start", ownerA.orgId, a.id, attemptedClaim.p_claim_token, first.idempotencyKey,
+      ]);
+      const wrongMember = await memberA.db.rpc("start_hunter", { ...attemptedClaim, ...signedStart });
+      expect(wrongMember.error?.code).toBe("42501");
+      const tamperedStart = await ownerA.db.rpc("start_hunter", {
+        ...attemptedClaim, ...signedStart, p_idempotency_key: generateIdempotencyKey("tampered"),
+      });
+      expect(tamperedStart.error?.code).toBe("42501");
+
+      await expect(runProspectSearch(ownerA.repos, args(b.id))).rejects.toBeInstanceOf(NotFoundError);
+      await expect(runProspectSearch(new Repositories(ownerA.db, ownerB.orgId, ownerA.userId), args(b.id)))
+        .rejects.toBeInstanceOf(ForbiddenError);
+      await expect(runProspectSearch(new Repositories(nomemDb, ownerA.orgId, nomemId), first)).rejects.toBeInstanceOf(ForbiddenError);
+      await expect(runProspectSearch(new Repositories(createAnonDataClient(config), ownerA.orgId, ownerA.userId), first))
+        .rejects.toBeInstanceOf(ForbiddenError);
+      await expect(runProspectSearch(ownerA.repos, args(disabled.id))).rejects.toMatchObject({ code: "VALIDATION" });
+      expect(search).not.toHaveBeenCalled();
+
+      const legacy = args(a.id);
+      const legacyRun = await ownerA.repos.createRun(a.id, legacy.idempotencyKey);
+      await expect(runProspectSearch(ownerA.repos, legacy)).rejects.toThrow(/ajena a Hunter/u);
+      await expect(runProspectSearch(ownerA.repos, first)).rejects.toBeInstanceOf(ConflictError);
+      await ownerA.repos.transitionRun(legacyRun.id, "queued", "running");
+      await expect(runProspectSearch(ownerA.repos, first)).rejects.toBeInstanceOf(ConflictError);
+      await ownerA.repos.finalizeRun(legacyRun.id, "failed");
+      await expect(runProspectSearch(ownerA.repos, legacy)).rejects.toThrow(/ajena a Hunter/u);
+
+      const staleLegacy = args(b.id);
+      const stale = await ownerB.repos.createRun(b.id, staleLegacy.idempotencyKey);
+      await new Promise((resolve) => setTimeout(resolve, 30_100));
+      const expiredProof = await ownerA.db.rpc("start_hunter", { ...attemptedClaim, ...signedStart });
+      expect(expiredProof.error?.code).toBe("42501");
+      await expect(runProspectSearch(ownerA.repos, first)).rejects.toThrow(/ejecución activa/u);
+      expect(await ownerB.repos.getRun(stale.id)).toEqual(stale);
+      expect(await ownerB.repos.transitionRun(stale.id, "queued", "running")).toMatchObject({
+        id: stale.id, status: "running", startedAt: expect.any(String),
+      });
+      await expect(runProspectSearch(ownerA.repos, first)).rejects.toThrow(/ejecución activa/u);
+      await ownerB.repos.finalizeRun(stale.id, "failed");
+      await expect(runProspectSearch(ownerB.repos, staleLegacy)).rejects.toThrow(/ajena a Hunter/u);
+      const release = Promise.withResolvers<void>();
+      const entered = Promise.withResolvers<void>();
+      search.mockImplementationOnce(async function (this: FakeSearchProvider, input, limits) {
+        entered.resolve();
+        await release.promise;
+        return originalSearch.call(this, input, limits);
+      });
+      const pending = runProspectSearch(ownerA.repos, first);
+      let completed: Run;
+      try {
+        await Promise.race([entered.promise, pending]);
+        expect(search).toHaveBeenCalledOnce();
+        expect(search.mock.calls[0][1].maxResults).toBe(20);
+        const [replayA, replayB] = await Promise.all([
+          runProspectSearch(ownerA.repos, first), runProspectSearch(memberA.repos, first),
+          expect(runProspectSearch(ownerB.repos, args(b.id))).rejects.toBeInstanceOf(ConflictError),
+          expect(runProspectSearch(ownerA.repos, { ...first, campaignId: disabled.id }))
+            .rejects.toBeInstanceOf(ConflictError),
+        ]);
+        expect(replayA.status).toBe("running");
+        expect(replayB.id).toBe(replayA.id);
+        await Promise.all([
+          expect(ownerA.repos.finalizeRun(replayA.id, "failed")).rejects.toBeInstanceOf(ConflictError),
+          expect(ownerA.repos.finishHunter(replayA.id, randomUUID(), [], "SEARCH_PROVIDER_FAILED"))
+            .rejects.toBeInstanceOf(NotFoundError),
+        ]);
+      } finally {
+        release.resolve();
+        completed = await pending;
+      }
+      expect(completed).toMatchObject({ status: "completed", totalFound: 2, costEstimate: 0 });
+      expect(await runProspectSearch(ownerA.repos, first)).toEqual(completed);
+      expect(search).toHaveBeenCalledOnce();
+      await expect(ownerB.repos.getRun(completed.id)).rejects.toBeInstanceOf(NotFoundError);
+
+      // Same fixture/domain is distinct per org; repeated search in the same
+      // org keeps the prospect ID and doesn't duplicate its evidence.
+      const aProspect = (await ownerA.repos.listProspects()).find((p) => p.normalizedDomain === "lumen.hunter.example")!;
+      expect(aProspect).toMatchObject({ name: "Estudio Lumen (ficticio)" });
+      const evidence = await ownerA.repos.listEvidence(aProspect.id);
+      expect(evidence).toHaveLength(2);
+      expect(evidence).toContainEqual(expect.objectContaining({
+        sourceUrl: "https://lumen.hunter.example/fixture/perfil", signalKind: "fact",
+        excerpt: expect.stringContaining("Ficha sintética"),
+      }));
+      expect(new Date(evidence[0].observedAt).toISOString()).toBe("2026-12-01T09:00:00.000Z");
+
+      // Retry literal signed RPC requests (same expiry, MAC, token and body)
+      // after their original writes have been acknowledged.
+      const bToken = randomUUID();
+      const bStart = {
+        p_organization_id: ownerB.orgId, p_campaign_id: b.id, p_idempotency_key: first.idempotencyKey,
+        p_claim_token: bToken,
+        ...signHunterRequest(ownerB.userId, ["start", ownerB.orgId, b.id, bToken, first.idempotencyKey]),
+      };
+      const bClaim = await ownerB.db.rpc("start_hunter", bStart);
+      expect(bClaim).toMatchObject({ error: null, data: { run: { status: "running" }, maxResults: 1 } });
+      const bRun = (bClaim.data as { run: { id: string } }).run;
+      expect(await ownerB.db.rpc("start_hunter", bStart)).toMatchObject({
+        error: null, data: { run: bRun, query: null, maxResults: null },
+      });
+      const bPayload = JSON.stringify([{
+        domain: aProspect.normalizedDomain, title: aProspect.name, website: aProspect.website,
+        source: evidence[0].sourceUrl, excerpt: evidence[0].excerpt,
+        observed_at: new Date(evidence[0].observedAt).toISOString(),
+      }]);
+      const bFinish = {
+        p_organization_id: ownerB.orgId, p_run_id: bRun.id, p_claim_token: bToken,
+        p_results: bPayload, p_error_code: null,
+        ...signHunterRequest(ownerB.userId, ["finish", ownerB.orgId, bRun.id, bToken, "-", bPayload]),
+      };
+      const bClosed = await ownerB.db.rpc("finish_hunter", bFinish);
+      expect(bClosed).toMatchObject({ error: null, data: { status: "completed", total_found: 1 } });
+      const bProspect = (await ownerB.repos.listProspects()).find((p) => p.normalizedDomain === aProspect.normalizedDomain)!;
+      expect(bProspect.id).not.toBe(aProspect.id);
+      const bEvidence = await ownerB.repos.listEvidence(bProspect.id);
+      expect(bEvidence).toHaveLength(1);
+      expect(await ownerB.db.rpc("start_hunter", bStart)).toMatchObject({
+        error: null, data: { run: bClosed.data, query: null, maxResults: null },
+      });
+      expect(await ownerB.db.rpc("finish_hunter", bFinish)).toMatchObject({ error: null, data: bClosed.data });
+      expect(await ownerB.repos.listEvidence(bProspect.id)).toEqual(bEvidence);
+      expect(await ownerB.repos.getProspect(bProspect.id)).toEqual(bProspect);
+      expect(await ownerB.repos.listEvidence(aProspect.id)).toEqual([]);
+
+      search.mockImplementationOnce(async function (this: FakeSearchProvider, input, limits) {
+        const [valid] = await originalSearch.call(this, input, limits);
+        return [valid, { ...valid, sourceUrl: "https://invalid.example" }];
+      });
+      expect(await runProspectSearch(ownerA.repos, args(a.id))).toMatchObject({
+        status: "partial", errorCode: "SEARCH_INVALID_RESULTS", totalFound: 1,
+      });
+      expect((await ownerA.repos.listProspects()).filter((p) => p.normalizedDomain === aProspect.normalizedDomain))
+        .toEqual([aProspect]);
+      expect(await ownerA.repos.listEvidence(aProspect.id)).toEqual(evidence);
+
+      search.mockRejectedValueOnce(new TransientSearchError("no exponer"))
+        .mockRejectedValueOnce(new TransientSearchError("no exponer"));
+      const failedArgs = args(a.id);
+      const failed = await runProspectSearch(ownerA.repos, failedArgs);
+      expect(failed).toMatchObject({ status: "failed", errorCode: "SEARCH_PROVIDER_FAILED", totalFound: 0 });
+      expect(await runProspectSearch(ownerA.repos, failedArgs)).toEqual(failed);
+      // Claim without a terminal write models process loss. Use the real DB
+      // lease, without changing the clock or disabling history protection.
+      const abandoned = args(b.id);
+      const abandonedToken = randomUUID();
+      const claim = await ownerB.repos.startHunter(b.id, abandoned.idempotencyKey, abandonedToken);
+      expect(claim.run.status).toBe("running");
+      const synthetic = {
+        domain: "lumen.hunter.example", title: "Lumen (ficticio)", website: "https://lumen.hunter.example",
+        source: "https://lumen.hunter.example/fixture/perfil", observed_at: "2026-12-01T09:00:00.000Z",
+        excerpt: "Ficha sintética",
+      };
+      const payload = JSON.stringify([synthetic]);
+      const finishArgs = {
+        p_organization_id: ownerB.orgId, p_run_id: claim.run.id, p_claim_token: abandonedToken,
+        p_results: payload, p_error_code: null, p_expires: attemptedClaim.p_expires, p_mac: attemptedClaim.p_mac,
+      };
+      const directFinish = await ownerB.db.rpc("finish_hunter", {
+        ...finishArgs, p_expires: Math.floor(Date.now() / 1000) + 30,
+      });
+      expect(directFinish.error?.code).toBe("42501");
+      const signedFinish = signHunterRequest(ownerB.userId, [
+        "finish", ownerB.orgId, claim.run.id, abandonedToken, "-", payload,
+      ]);
+      const tampered = await ownerB.db.rpc("finish_hunter", {
+        ...finishArgs, ...signedFinish, p_results: "[]",
+      });
+      expect(tampered.error?.code).toBe("42501");
+      await expect(ownerA.repos.finishHunter(claim.run.id, abandonedToken, [], null))
+        .rejects.toBeInstanceOf(NotFoundError);
+      await expect(new Repositories(ownerA.db, ownerB.orgId, ownerA.userId)
+        .finishHunter(claim.run.id, abandonedToken, [], null)).rejects.toBeInstanceOf(ForbiddenError);
+      await expect(ownerB.repos.finishHunter(claim.run.id, abandonedToken, [synthetic, synthetic], null))
+        .rejects.toMatchObject({ code: "VALIDATION" });
+      await expect(ownerB.repos.finishHunter(claim.run.id, abandonedToken, [
+        { ...synthetic, observed_at: "2099-12-01T09:00:00.000Z" },
+      ], null)).rejects.toMatchObject({ code: "VALIDATION" });
+      await expect(ownerB.repos.finishHunter(claim.run.id, abandonedToken, [
+        { ...synthetic, observed_at: "2026-02-30T09:00:00.000Z" },
+      ], null)).rejects.toMatchObject({ code: "VALIDATION" });
+      // All five fresh reservations still fit in the daily budget despite
+      // the exact signed replays above. The next fresh claim is denied.
+      expect(search).toHaveBeenCalledTimes(4);
+      await new Promise((resolve) => setTimeout(resolve, 30_100));
+      await expect(runProspectSearch(ownerB.repos, args(b.id))).rejects.toBeInstanceOf(RateLimitedError);
+      const expired = await runProspectSearch(ownerB.repos, abandoned);
+      expect(expired).toMatchObject({ id: claim.run.id, status: "failed", errorCode: "SEARCH_EXPIRED" });
+      expect(await ownerB.repos.finishHunter(expired.id, abandonedToken, [], null)).toEqual(expired);
+      expect(await runProspectSearch(ownerA.repos, first)).toEqual(completed);
+      expect(search).toHaveBeenCalledTimes(4);
+    } finally {
+      search.mockRestore();
+      vi.unstubAllEnvs();
+    }
+  }, 80_000);
+
   describe("contrato de escritura de run y estados", () => {
     it("recorre queued → running → completed y fija marcas de tiempo", async () => {
       const run = await ownerA.repos.createRun(

@@ -11,9 +11,26 @@
  */
 
 import { createClient, type BackendClient } from "@aws-amplifygen3/backend-client-js";
-import type { Database } from "./database.types";
+import type { Database, Json } from "./database.types";
 
-export type DataClient = BackendClient<Database>;
+// RPCs from the additive Hunter migration. Keep the baseline generated REG-48
+// schema intact; the private reservation ledger is not an app-facing table.
+type AppDatabase = Database & {
+  public: {
+    Functions: {
+      start_hunter: {
+        Args: { p_organization_id: string; p_campaign_id: string; p_idempotency_key: string; p_claim_token: string; p_expires: number; p_mac: string };
+        Returns: Json;
+      };
+      finish_hunter: {
+        Args: { p_organization_id: string; p_run_id: string; p_claim_token: string; p_results: string; p_error_code: string | null; p_expires: number; p_mac: string };
+        Returns: Database["public"]["Tables"]["run"]["Row"];
+      };
+    };
+  };
+};
+
+export type DataClient = BackendClient<AppDatabase>;
 
 export interface DataClientConfig {
   /** URL base del backend (p. ej. http://localhost:3001 en local). */
@@ -45,7 +62,7 @@ export function createUserDataClient(
   config: DataClientConfig,
   token: string,
 ): DataClient {
-  return createClient<Database>(config.url, config.publishableKey, {
+  return createClient<AppDatabase>(config.url, config.publishableKey, {
     local: config.local ?? isLoopbackUrl(config.url),
     webTokenProvider: () => token,
     ...(config.fetch ? { global: { fetch: config.fetch } } : {}),
@@ -53,7 +70,7 @@ export function createUserDataClient(
 }
 
 export function createAnonDataClient(config: DataClientConfig): DataClient {
-  return createClient<Database>(config.url, config.publishableKey, {
+  return createClient<AppDatabase>(config.url, config.publishableKey, {
     local: config.local ?? isLoopbackUrl(config.url),
     ...(config.fetch ? { global: { fetch: config.fetch } } : {}),
   });

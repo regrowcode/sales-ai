@@ -11,6 +11,7 @@ export type DomainErrorCode =
   | "FORBIDDEN"
   | "NOT_FOUND"
   | "CONFLICT"
+  | "RATE_LIMITED"
   | "VALIDATION"
   | "UNAVAILABLE"
   | "UNKNOWN";
@@ -52,6 +53,12 @@ export class UnavailableError extends DomainError {
   constructor(message = "servicio de datos no disponible") {
     super("UNAVAILABLE", message, 503);
     this.name = "UnavailableError";
+  }
+}
+
+export class RateLimitedError extends DomainError {
+  constructor() {
+    super("RATE_LIMITED", "cuota diaria de búsqueda agotada", 429);
   }
 }
 
@@ -101,6 +108,8 @@ export function toDomainError(error: unknown): DomainError {
     case "23503":
       return new ConflictError("referencia cruzada rechazada");
     case "23514":
+    case "22007":
+    case "22008":
     case "22023":
     case "22P02":
       return new DomainError("VALIDATION", "entrada inválida", 422);
@@ -108,6 +117,9 @@ export function toDomainError(error: unknown): DomainError {
       return new ConflictError("escritura rechazada por el contrato de ejecución");
     case "WRITE_CONFLICT":
       return new ConflictError("escritura rechazada por una restricción o por el control de acceso");
+    case "55P03":
+    case "57014":
+      return new UnavailableError();
     default:
       break;
   }
