@@ -108,6 +108,7 @@ function mapProspect(r: ProspectRow): Prospect {
     website: r.website,
     score: r.score,
     scoreReasons: (r.score_reasons as Prospect["scoreReasons"]) ?? null,
+    scoreProvenance: r.score_provenance === "synthetic" ? "synthetic" : null,
     status: r.status as Prospect["status"],
     createdAt: r.created_at,
     updatedAt: r.updated_at,
@@ -136,6 +137,7 @@ function mapDraft(r: DraftRow, evidenceIds: string[] = []): Draft {
     body: r.body,
     evidenceIds,
     status: r.status as Draft["status"],
+    provenance: r.provenance === "synthetic" ? "synthetic" : null,
     createdAt: r.created_at,
     updatedAt: r.updated_at,
   };
@@ -493,10 +495,18 @@ export class Repositories {
   // -- drafts ---------------------------------------------------------------
 
   async listDrafts(prospectId?: string, page: Partial<Page> = {}): Promise<Draft[]> {
+    return this.listDraftSource(false, prospectId, page);
+  }
+
+  async listAnalysisDrafts(prospectId?: string, page: Partial<Page> = {}): Promise<Draft[]> {
+    return this.listDraftSource(true, prospectId, page);
+  }
+
+  private async listDraftSource(official: boolean, prospectId: string | undefined, page: Partial<Page>): Promise<Draft[]> {
     const { limit, offset } = clampPage(page);
-    let query = this.db
-      .from("draft")
-      .select("*")
+    const source = official ? this.db.from("official_analysis_draft").select("*")
+      : this.db.from("draft").select("*").is("provenance", null);
+    let query = source
       .eq("organization_id", this.organizationId)
       .order("created_at", { ascending: false })
       .order("id", { ascending: false })
@@ -511,9 +521,17 @@ export class Repositories {
   }
 
   async getDraft(id: string): Promise<Draft> {
-    const { data, error } = await this.db
-      .from("draft")
-      .select("*")
+    return this.getDraftFromSource(id, false);
+  }
+
+  async getAnalysisDraft(id: string): Promise<Draft> {
+    return this.getDraftFromSource(id, true);
+  }
+
+  private async getDraftFromSource(id: string, official: boolean): Promise<Draft> {
+    const source = official ? this.db.from("official_analysis_draft").select("*")
+      : this.db.from("draft").select("*").is("provenance", null);
+    const { data, error } = await source
       .eq("id", id)
       .eq("organization_id", this.organizationId)
       .single();

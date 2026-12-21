@@ -32,21 +32,28 @@ const FIXTURES: readonly SearchResult[] = [
     title: "  Estudio   Lumen (ficticio) ",
     sourceUrl: "https://lumen.hunter.example/fixture/perfil#resumen",
     observedAt: "2026-12-01T10:00:00+01:00",
-    excerpt: "Ficha sintética: Estudio Lumen es una agencia digital ficticia.",
+    excerpt: "Ficha sintética: somos una agencia digital en España.",
   },
   {
     website: "https://lumen.hunter.example/equipo",
     title: "Estudio Lumen (ficticio)",
     sourceUrl: "https://lumen.hunter.example/fixture/servicios",
     observedAt: "2026-12-01T09:00:00Z",
-    excerpt: "Ficha sintética: se describen servicios simulados de diseño web.",
+    excerpt: "Ficha sintética: buscamos un socio white-label para desarrollo web.",
   },
   {
     website: "https://delta.hunter.example/",
     title: "Taller Delta (ficticio)",
     sourceUrl: "https://delta.hunter.example/fixture/perfil",
     observedAt: "2026-12-02T09:00:00Z",
-    excerpt: "Ficha sintética: Taller Delta es un estudio de software ficticio.",
+    excerpt: "Ficha sintética: no buscamos un socio white-label para desarrollo web.",
+  },
+  {
+    website: "https://delta.hunter.example/",
+    title: "Taller Delta (ficticio)",
+    sourceUrl: "https://delta.hunter.example/fixture/agencia",
+    observedAt: "2026-12-02T09:00:00Z",
+    excerpt: "Ficha sintética: somos una agencia digital en España.",
   },
 ];
 

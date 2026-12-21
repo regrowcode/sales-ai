@@ -13,10 +13,33 @@
 import { createClient, type BackendClient } from "@aws-amplifygen3/backend-client-js";
 import type { Database, Json } from "./database.types";
 
-// RPCs from the additive Hunter migration. Keep the baseline generated REG-48
-// schema intact; the private reservation ledger is not an app-facing table.
+// Additive RPCs and read models. Private leases/claims are not app-facing.
 type AppDatabase = Database & {
   public: {
+    Views: {
+      official_analysis_draft: {
+        Row: Database["public"]["Tables"]["draft"]["Row"];
+        Relationships: [];
+      };
+    };
+    Tables: {
+      prospect_analysis: {
+        Row: {
+          id: string; organization_id: string; prospect_id: string; created_at: string;
+          status: string; findings: Json; score: number | null; score_reasons: Json;
+          score_version: string; provenance: string; draft_id: string | null; error_code: string | null;
+        };
+        Insert: Record<string, never>;
+        Update: Record<string, never>;
+        Relationships: [];
+      };
+      prospect_analysis_evidence: {
+        Row: { organization_id: string; prospect_id: string; analysis_id: string; evidence_id: string };
+        Insert: Record<string, never>;
+        Update: Record<string, never>;
+        Relationships: [];
+      };
+    };
     Functions: {
       start_hunter: {
         Args: { p_organization_id: string; p_campaign_id: string; p_idempotency_key: string; p_claim_token: string; p_expires: number; p_mac: string };
@@ -25,6 +48,18 @@ type AppDatabase = Database & {
       finish_hunter: {
         Args: { p_organization_id: string; p_run_id: string; p_claim_token: string; p_results: string; p_error_code: string | null; p_expires: number; p_mac: string };
         Returns: Database["public"]["Tables"]["run"]["Row"];
+      };
+      start_prospect_analysis: {
+        Args: { p_organization_id: string; p_prospect_id: string; p_idempotency_key: string; p_claim_token: string; p_deadline_ms: number; p_expires: number; p_mac: string };
+        Returns: Json;
+      };
+      finish_prospect_analysis: {
+        Args: { p_organization_id: string; p_analysis_id: string; p_claim_token: string; p_payload: string; p_error_code: string | null; p_deadline_ms: number; p_expires: number; p_mac: string };
+        Returns: Json;
+      };
+      review_analysis_draft: {
+        Args: { p_organization_id: string; p_draft_id: string; p_decision: string; p_expires: number; p_mac: string };
+        Returns: Json;
       };
     };
   };
@@ -41,6 +76,8 @@ export interface DataClientConfig {
   local?: boolean;
   /** `fetch` de transporte personalizado (tests de reconexión/diagnóstico). */
   fetch?: typeof fetch;
+  /** Permit scoped consumers to disable the SDK's transient retries. */
+  retry?: boolean;
 }
 
 const LOOPBACK_HOSTS = new Set(["localhost", "127.0.0.1", "::1", "0.0.0.0"]);
@@ -65,6 +102,7 @@ export function createUserDataClient(
   return createClient<AppDatabase>(config.url, config.publishableKey, {
     local: config.local ?? isLoopbackUrl(config.url),
     webTokenProvider: () => token,
+    ...(config.retry === undefined ? {} : { db: { retry: config.retry } }),
     ...(config.fetch ? { global: { fetch: config.fetch } } : {}),
   });
 }

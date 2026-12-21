@@ -65,6 +65,7 @@ export type Database = {
           id: string
           organization_id: string
           prospect_id: string
+          provenance: string | null
           status: string
           updated_at: string
         }
@@ -74,6 +75,7 @@ export type Database = {
           id?: string
           organization_id: string
           prospect_id: string
+          provenance?: string | null
           status?: string
           updated_at?: string
         }
@@ -83,6 +85,7 @@ export type Database = {
           id?: string
           organization_id?: string
           prospect_id?: string
+          provenance?: string | null
           status?: string
           updated_at?: string
         }
@@ -140,6 +143,7 @@ export type Database = {
           confidence: number | null
           created_at: string
           excerpt: string | null
+          hunter_run_id: string | null
           id: string
           observed_at: string
           organization_id: string
@@ -151,6 +155,7 @@ export type Database = {
           confidence?: number | null
           created_at?: string
           excerpt?: string | null
+          hunter_run_id?: string | null
           id?: string
           observed_at: string
           organization_id: string
@@ -162,6 +167,7 @@ export type Database = {
           confidence?: number | null
           created_at?: string
           excerpt?: string | null
+          hunter_run_id?: string | null
           id?: string
           observed_at?: string
           organization_id?: string
@@ -238,6 +244,7 @@ export type Database = {
           normalized_domain: string
           organization_id: string
           score: number | null
+          score_provenance: string | null
           score_reasons: Json | null
           status: string
           updated_at: string

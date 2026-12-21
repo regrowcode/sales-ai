@@ -92,6 +92,7 @@ export interface Prospect {
   website: string | null;
   score: number | null;
   scoreReasons: ScoreReason[] | null;
+  scoreProvenance: "synthetic" | null;
   status: ProspectStatus;
   createdAt: IsoTimestamp;
   updatedAt: IsoTimestamp;
@@ -116,6 +117,7 @@ export interface Draft {
   body: string;
   evidenceIds: string[];
   status: DraftStatus;
+  provenance: "synthetic" | null;
   createdAt: IsoTimestamp;
   updatedAt: IsoTimestamp;
 }

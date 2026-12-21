@@ -63,13 +63,15 @@ export async function signInWithPassword(
 export async function listMemberships(
   db: DataClient,
   userId: string,
+  signal?: AbortSignal,
 ): Promise<OrganizationContext[]> {
-  const { data, error } = await db
+  const query = db
     .from("organization_member")
     .select("*")
     .eq("user_id", userId)
     .order("created_at", { ascending: true });
-  if (error) throw toDomainError(error);
+  const { data, error, status } = await (signal ? query.abortSignal(signal) : query);
+  if (error) throw toDomainError({ code: error.code, status });
   return (data ?? []).map((m) => ({
     organizationId: m.organization_id,
     role: m.role as MemberRole,
@@ -84,8 +86,9 @@ export async function listMemberships(
 export async function resolveOrganization(
   db: DataClient,
   userId: string,
+  signal?: AbortSignal,
 ): Promise<OrganizationContext> {
-  const memberships = await listMemberships(db, userId);
+  const memberships = await listMemberships(db, userId, signal);
   if (memberships.length === 0) {
     throw new ForbiddenError("el usuario no pertenece a ninguna organización");
   }

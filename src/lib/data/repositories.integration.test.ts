@@ -32,6 +32,9 @@ import { generateIdempotencyKey } from "@/lib/domain/idempotency";
 import { runProspectSearch } from "@/lib/hunter/run-prospect-search";
 import { FakeSearchProvider, TransientSearchError } from "@/lib/hunter/search-provider";
 import { signHunterRequest } from "@/lib/data/hunter-authority";
+import { createProspectAnalysis } from "@/lib/analysis/analyze-prospect";
+import { FakeDraftProvider, FakeResearchProvider } from "@/lib/analysis/providers";
+import { draftText, findingsFor, groundedFacts, scoreFacts, type AnalysisResult } from "@/lib/analysis/rules";
 
 // --- Configuración del stack (propiedad del harness; identidad verificable) --
 // `loadOwnedStack()` descubre el estado propio (`stack-<nonce>.json`), ejecuta
@@ -137,6 +140,154 @@ function settlesWithin(p: Promise<unknown>, timeoutMs: number): Promise<boolean>
     };
     p.then(settled, settled);
   });
+}
+
+const psqlArgs = (container: string) => [
+  "exec", "-i", container, "psql", "-X", "-qAt", "-v", "ON_ERROR_STOP=1", "-U", "amplify_admin", "-d", "amplify",
+];
+
+function installAnalysisKey(): string {
+  const key = randomBytes(32).toString("hex");
+  execFileSync("docker", psqlArgs(ownedStackContainer(state)), {
+    input: `CREATE TEMP TABLE ephemeral_analysis_key (key bytea);
+COPY ephemeral_analysis_key FROM STDIN;
+\\\\x${key}
+\\.
+INSERT INTO hunter_private.authority (mac_key) SELECT key FROM ephemeral_analysis_key
+ON CONFLICT (singleton) DO UPDATE SET mac_key = excluded.mac_key;
+`,
+    stdio: ["pipe", "ignore", "ignore"], timeout: 5_000,
+  });
+  return key;
+}
+
+type AnalysisLock = "advisory" | "evidence-read" | "draft-write";
+
+async function withAnalysisLock<T>(mode: AnalysisLock, task: (holderPid: number) => Promise<T>): Promise<T> {
+  const session = spawn("docker", psqlArgs(ownedStackContainer(state)), { stdio: ["pipe", "pipe", "ignore"] });
+  const seen = Promise.withResolvers<number>();
+  let output = "";
+  session.stdout.setEncoding("utf8").on("data", (chunk: string) => {
+    output += chunk;
+    const pid = /REG50_LOCK_HELD=(\d+)\n/u.exec(output)?.[1];
+    if (pid) seen.resolve(Number(pid));
+  });
+  session.on("error", seen.reject);
+  session.stdin.on("error", seen.reject);
+  const stopped = new Promise<void>((resolve) => session.once("close", () => {
+    seen.reject(new Error("sesión de bloqueo cerrada"));
+    resolve();
+  }));
+  const sql = {
+    advisory: "SELECT pg_advisory_xact_lock(490049, 1);",
+    "evidence-read": "LOCK TABLE public.evidence IN ACCESS EXCLUSIVE MODE;",
+    "draft-write": "LOCK TABLE public.draft IN SHARE MODE;",
+  }[mode];
+  try {
+    session.stdin.write(`SET idle_in_transaction_session_timeout = '10s'; SET lock_timeout = '3s'; BEGIN;
+${sql}
+SELECT 'REG50_LOCK_HELD=' || pg_backend_pid();\n`);
+    if (!await settlesWithin(seen.promise, 4_000)) throw new Error("bloqueo de prueba no adquirido a tiempo");
+    return await task(await seen.promise);
+  } finally {
+    session.stdin.end("ROLLBACK;\n");
+    if (!await settlesWithin(stopped, 2_000)) session.kill("SIGKILL");
+  }
+}
+
+interface SqlDeadlineTrace {
+  code: string;
+  phase: "advisory" | "evidence-read" | "draft-write" | "deadline" | "other";
+  startRelativeMs: number;
+  endRelativeMs: number;
+  leaseRelativeMs: number | null;
+  held: boolean;
+}
+
+/** Execute the signed RPC with the DB clock and capture only sanitized
+ * diagnostics. The outer psql connection and HTTP transport are not timed. */
+function traceSqlDeadline(user: UserContext, mode: AnalysisLock, holderPid: number, windowMs: number, operation:
+  | { prospectId: string; idempotencyKey: string; token: string }
+  | { analysisId: string; token: string; payload: string },
+): SqlDeadlineTrace {
+  const data = Buffer.from(JSON.stringify({
+    user: user.userId, org: user.orgId, mode, holderPid, windowMs, ...operation,
+  })).toString("hex");
+  const text = execFileSync("docker", psqlArgs(ownedStackContainer(state)), {
+    input: `
+SET statement_timeout = '4s';
+CREATE TEMP TABLE reg50_deadline_trace (sample jsonb);
+DO $trace$
+DECLARE
+  v jsonb := convert_from(decode('${data}', 'hex'), 'UTF8')::jsonb;
+  v_org uuid := (v->>'org')::uuid;
+  v_token uuid := (v->>'token')::uuid;
+  v_id uuid := (v->>'analysisId')::uuid;
+  v_user text := v->>'user';
+  v_key bytea;
+  v_deadline bigint;
+  v_expires bigint;
+  v_mac text;
+  v_started timestamptz;
+  v_ended timestamptz;
+  v_lease timestamptz;
+  v_code text := '00000';
+  v_context text := '';
+BEGIN
+  PERFORM set_config('request.jwt.claims', jsonb_build_object('sub', v_user, 'role', 'authenticated')::text, true);
+  IF auth.uid() IS DISTINCT FROM v_user THEN RAISE EXCEPTION 'test identity unavailable'; END IF;
+  SELECT mac_key INTO STRICT v_key FROM hunter_private.authority WHERE singleton;
+  IF v_id IS NOT NULL THEN
+    SELECT lease_expires_at INTO STRICT v_lease FROM public.prospect_analysis WHERE id = v_id;
+  END IF;
+  v_deadline := floor(extract(epoch FROM clock_timestamp()) * 1000) + (v->>'windowMs')::integer;
+  v_expires := floor(extract(epoch FROM clock_timestamp())) + 30;
+  v_mac := encode(public.hmac(convert_to(array_to_string(
+    ARRAY['hunter-v1', encode(convert_to(v_user, 'UTF8'), 'hex'), v_expires::text] ||
+    CASE WHEN v_id IS NULL
+      THEN ARRAY['analysis-start', v_org::text, v->>'prospectId', v_token::text, v->>'idempotencyKey', v_deadline::text]
+      ELSE ARRAY['analysis-finish', v_org::text, v_id::text, v_token::text, v_deadline::text, '-', v->>'payload']
+    END, chr(10)), 'UTF8'), v_key, 'sha256'), 'hex');
+  v_started := clock_timestamp();
+  BEGIN
+    IF v_id IS NULL THEN
+      PERFORM public.start_prospect_analysis(v_org, (v->>'prospectId')::uuid, v->>'idempotencyKey',
+        v_token, v_deadline, v_expires, v_mac);
+    ELSE
+      PERFORM public.finish_prospect_analysis(v_org, v_id, v_token, v->>'payload', NULL, v_deadline, v_expires, v_mac);
+    END IF;
+  EXCEPTION WHEN query_canceled OR OTHERS THEN
+    GET STACKED DIAGNOSTICS v_code = RETURNED_SQLSTATE, v_context = PG_EXCEPTION_CONTEXT;
+  END;
+  v_ended := clock_timestamp();
+  INSERT INTO reg50_deadline_trace VALUES (jsonb_build_object(
+    'code', v_code,
+    'phase', CASE
+      WHEN strpos(v_context, 'pg_advisory_xact_lock') > 0 THEN 'advisory'
+      WHEN strpos(v_context, 'LOCK TABLE public.evidence') > 0 THEN 'evidence-read'
+      WHEN strpos(v_context, 'LOCK TABLE public.draft') > 0 THEN 'draft-write'
+      WHEN strpos(v_context, 'analysis_time_left') > 0 THEN 'deadline'
+      ELSE 'other' END,
+    'startRelativeMs', floor(extract(epoch FROM v_started) * 1000) - v_deadline,
+    'endRelativeMs', floor(extract(epoch FROM v_ended) * 1000) - v_deadline,
+    'leaseRelativeMs', floor(extract(epoch FROM (v_ended - v_lease)) * 1000),
+    'held', EXISTS (
+      SELECT 1 FROM pg_locks l WHERE l.pid = (v->>'holderPid')::integer AND l.granted AND
+        CASE v->>'mode'
+          WHEN 'advisory' THEN l.locktype = 'advisory' AND l.classid = 490049 AND l.objid = 1
+          WHEN 'evidence-read' THEN l.relation = 'public.evidence'::regclass AND l.mode = 'AccessExclusiveLock'
+          WHEN 'draft-write' THEN l.relation = 'public.draft'::regclass AND l.mode = 'ShareLock'
+        END
+    )
+  ));
+END
+$trace$;
+SELECT sample FROM reg50_deadline_trace;`,
+    encoding: "utf8", stdio: ["pipe", "pipe", "ignore"], timeout: 6_000,
+  });
+  const trace = JSON.parse(text) as SqlDeadlineTrace;
+  if (process.env.REG50_SQL_TRACE === "1") process.stdout.write(`REG-50 SQL ${mode} ${JSON.stringify(trace)}\n`);
+  return trace;
 }
 
 describe("REG-48 · persistencia y acceso privado (stack local real)", () => {
@@ -509,6 +660,9 @@ describe("REG-48 · persistencia y acceso privado (stack local real)", () => {
       const abandonedToken = randomUUID();
       const claim = await ownerB.repos.startHunter(b.id, abandoned.idempotencyKey, abandonedToken);
       expect(claim.run.status).toBe("running");
+      await expect(createProspectAnalysis(ownerA, config).analyzeProspect({
+        prospectId: aProspect.id, idempotencyKey: generateIdempotencyKey("during-hunter"),
+      })).rejects.toBeInstanceOf(ConflictError);
       const synthetic = {
         domain: "lumen.hunter.example", title: "Lumen (ficticio)", website: "https://lumen.hunter.example",
         source: "https://lumen.hunter.example/fixture/perfil", observed_at: "2026-12-01T09:00:00.000Z",
@@ -557,6 +711,432 @@ describe("REG-48 · persistencia y acceso privado (stack local real)", () => {
       vi.unstubAllEnvs();
     }
   }, 80_000);
+
+  it.each(["advisory", "evidence-read"] as const)("REG-50: plazo SQL de inicio bajo %s", async (mode) => {
+    vi.stubEnv("HUNTER_RPC_KEY", installAnalysisKey());
+    try {
+      const prospect = (await ownerA.repos.listProspects()).find((row) => row.normalizedDomain === "otra-agenciadigital.es")!;
+      const args = { prospectId: prospect.id, idempotencyKey: generateIdempotencyKey(`analysis-${mode}`) };
+      const operation = { ...args, token: randomUUID() };
+      const before = await ownerA.db.from("prospect_analysis").select("id").order("id");
+      expect(before.error).toBeNull();
+      await withAnalysisLock(mode, async (holderPid) => {
+        const live = traceSqlDeadline(ownerA, mode, holderPid, 500, operation);
+        expect(live).toMatchObject({ phase: mode, code: "55P03", held: true });
+        expect(live.startRelativeMs).toBeLessThan(-300);
+        // NOWAIT for sources; advisory consumes only the remaining SQL budget.
+        // The tolerance is for SQL scheduling, not gateway/HTTP delays.
+        if (mode === "evidence-read") expect(live.endRelativeMs).toBeLessThan(0);
+        else {
+          expect(live.endRelativeMs).toBeGreaterThan(-120);
+          expect(live.endRelativeMs).toBeLessThan(250);
+        }
+        const expired = traceSqlDeadline(ownerA, mode, holderPid, -100, operation);
+        expect(expired).toMatchObject({ phase: "deadline", code: "57014", held: true });
+        expect(expired.startRelativeMs).toBeGreaterThanOrEqual(100);
+        if (mode === "evidence-read") {
+          const wire: { status: number; retryAfter: string | null }[] = [];
+          const transport: typeof fetch = async (input, init) => {
+            const response = await fetch(input, init);
+            const url = input instanceof Request ? input.url : String(input);
+            if (url.includes("/rpc/start_prospect_analysis")) {
+              wire.push({ status: response.status, retryAfter: response.headers.get("retry-after") });
+            }
+            return response;
+          };
+          const commands = createProspectAnalysis(ownerA, { ...config, fetch: transport });
+          await expect(commands.analyzeProspect(args)).rejects.toMatchObject({ code: "UNAVAILABLE" });
+          // Regression: default SDK transparently resent this POST after the
+          // 503 + Retry-After. One wire response proves it didn't resend.
+          expect(wire).toHaveLength(1);
+          expect(wire[0].status).toBe(503);
+          expect(Number(wire[0].retryAfter)).toBeGreaterThan(0);
+        }
+      });
+      const late = traceSqlDeadline(ownerA, mode, 0, -100, operation);
+      expect(late).toMatchObject({ phase: "deadline", code: "57014", held: false });
+      const after = await ownerA.db.from("prospect_analysis").select("id").order("id");
+      expect(after).toMatchObject({ data: before.data, error: null });
+      const commands = createProspectAnalysis(ownerA, config);
+      const recovered = await commands.analyzeProspect(args);
+      expect(recovered).toMatchObject({ status: "insufficient_evidence", draftId: null });
+      expect(await commands.analyzeProspect(args)).toEqual(recovered);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it("REG-50: cierre contendido, rollback y recuperación de lease vencida", async () => {
+    vi.stubEnv("HUNTER_RPC_KEY", installAnalysisKey());
+    try {
+      let lumen = (await ownerA.repos.listProspects()).find((row) => row.normalizedDomain === "lumen.hunter.example");
+      if (!lumen) {
+        const c = await ownerA.repos.createCampaign({
+          name: "Research fixture", sector: "software", market: "ES", query: "fixture", maxResults: 20, enabled: true,
+        });
+        expect(await runProspectSearch(ownerA.repos, { campaignId: c.id, idempotencyKey: generateIdempotencyKey("hunter") }))
+          .toMatchObject({ status: "completed" });
+        lumen = (await ownerA.repos.listProspects()).find((row) => row.normalizedDomain === "lumen.hunter.example")!;
+      }
+      const sources = (await ownerA.repos.listEvidence(lumen.id)).map((e) => ({
+        id: e.id, sourceUrl: e.sourceUrl, observedAt: new Date(e.observedAt).toISOString(), excerpt: e.excerpt ?? "",
+      }));
+      const facts = groundedFacts(lumen.normalizedDomain, sources);
+      const scoring = scoreFacts(facts);
+      expect(scoring.score).toBe(90);
+      const payload = JSON.stringify({
+        findings: findingsFor(facts), ...scoring, body: draftText(facts.map((f) => f.signal)),
+      });
+      const org = ownerA.orgId;
+      const args = { prospectId: lumen.id, idempotencyKey: generateIdempotencyKey("analysis-lease") };
+      const token = randomUUID();
+      const draftBefore = await ownerA.repos.listAnalysisDrafts(lumen.id);
+      const scoreBefore = (await ownerA.repos.getProspect(lumen.id)).score;
+      const lease = Date.now() + 2_500;
+      const claim = await ownerA.db.rpc("start_prospect_analysis", {
+        p_organization_id: org, p_prospect_id: args.prospectId, p_idempotency_key: args.idempotencyKey,
+        p_claim_token: token, p_deadline_ms: lease,
+        ...signHunterRequest(ownerA.userId, ["analysis-start", org, args.prospectId, token, args.idempotencyKey, String(lease)]),
+      });
+      expect(claim.error).toBeNull();
+      const analysisId = (claim.data as { result: { analysisId: string } }).result.analysisId;
+      const operation = { analysisId, token, payload };
+      await withAnalysisLock("draft-write", async (holderPid) => {
+        const trace = traceSqlDeadline(ownerA, "draft-write", holderPid, 500, operation);
+        expect(trace).toMatchObject({ phase: "draft-write", code: "55P03", held: true });
+        expect(trace.startRelativeMs).toBeLessThan(-300);
+        expect(trace.endRelativeMs).toBeGreaterThan(-120);
+        expect(trace.endRelativeMs).toBeLessThan(250);
+      });
+      expect(await until(() => Date.now() > lease + 25, 4_000, 20)).toBe(true);
+      // Supply a new, still-live RPC cutoff to demonstrate that the original
+      // expired lease independently prevents publishing once the lock is gone.
+      const late = traceSqlDeadline(ownerA, "draft-write", 0, 700, operation);
+      expect(late).toMatchObject({ phase: "deadline", code: "57014", held: false });
+      expect(late.leaseRelativeMs).toBeGreaterThanOrEqual(0);
+      expect(late.endRelativeMs).toBeLessThan(0);
+      expect(await ownerA.repos.listAnalysisDrafts(lumen.id)).toEqual(draftBefore);
+      expect((await ownerA.repos.getProspect(lumen.id)).score).toBe(scoreBefore);
+      expect(await ownerA.db.from("prospect_analysis_evidence").select("evidence_id").eq("analysis_id", analysisId))
+        .toMatchObject({ data: [], error: null });
+      expect(await ownerA.db.from("prospect_analysis").select("status, draft_id, findings, score").eq("id", analysisId).single())
+        .toMatchObject({ data: { status: "running", draft_id: null, findings: [], score: null }, error: null });
+      const otherOrg = await ownerB.repos.createRun(ownerB.campaignId, generateIdempotencyKey("after-analysis-lease"));
+      await ownerB.repos.transitionRun(otherOrg.id, "queued", "running");
+      await ownerB.repos.finalizeRun(otherOrg.id, "failed");
+      const commands = createProspectAnalysis(ownerA, config);
+      const recovered = await commands.analyzeProspect(args);
+      expect(recovered).toMatchObject({ analysisId, status: "failed", errorCode: "ANALYSIS_TIMEOUT", draftId: null });
+      expect(await commands.analyzeProspect(args)).toEqual(recovered);
+      const delta = (await ownerA.repos.listProspects()).find((row) => row.normalizedDomain === "delta.hunter.example")!;
+      const fresh = await commands.analyzeProspect({
+        prospectId: delta.id, idempotencyKey: generateIdempotencyKey("analysis-after-lease"),
+      });
+      expect(fresh).toMatchObject({ status: "scored", score: 50 });
+      expect(fresh.analysisId).not.toBe(analysisId);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it("REG-50: análisis sintético, cuota, atomicidad, aislamiento y revisión", async () => {
+    const localKey = installAnalysisKey();
+    const protectedAcl = execFileSync("docker", [
+      "exec", "-i", ownedStackContainer(state), "psql", "-X", "-qAt", "-v", "ON_ERROR_STOP=1",
+      "-U", "amplify_admin", "-d", "amplify",
+    ], {
+      input: `
+SELECT has_column_privilege('authenticated','public.prospect_analysis','claim_hash','SELECT'),
+       has_table_privilege('authenticated','public.prospect_analysis','INSERT,UPDATE,DELETE,TRUNCATE'),
+       has_table_privilege('authenticated','public.prospect_analysis_evidence','INSERT,UPDATE,DELETE,TRUNCATE'),
+       has_table_privilege('authenticated','public.hunter_reservation','SELECT'),
+       has_any_column_privilege('anon','public.prospect_analysis','SELECT');
+`,
+      encoding: "utf8", stdio: ["pipe", "pipe", "ignore"], timeout: 5_000,
+    });
+    expect(protectedAcl.trim()).toBe("f|f|f|f|f");
+    vi.stubEnv("HUNTER_RPC_KEY", localKey);
+    vi.stubEnv("PROSPECT_ANALYSIS_DEADLINE_MS", "9000");
+    const server = (ctx: UserContext, transport = config) => createProspectAnalysis(ctx, transport);
+    const commands = server(ownerA);
+    const args = (prospectId: string) => ({ prospectId, idempotencyKey: generateIdempotencyKey("analysis") });
+    const draftProvider = vi.spyOn(FakeDraftProvider.prototype, "create");
+    const originalResearch = FakeResearchProvider.prototype.analyze;
+    const research = vi.spyOn(FakeResearchProvider.prototype, "analyze");
+    try {
+      // With the full suite, reuse the evidence already persisted by REG-49;
+      // when this test alone runs, persist the very same offline fixture.
+      let prospects = await ownerA.repos.listProspects();
+      const sharedHunterFixtures = prospects.some((p) => p.normalizedDomain === "lumen.hunter.example");
+      let campaignId = ownerA.campaignId;
+      if (!sharedHunterFixtures) {
+        const c = await ownerA.repos.createCampaign({
+          name: "Research fixture", sector: "software", market: "ES", query: "fixture", maxResults: 20, enabled: true,
+        });
+        expect(await runProspectSearch(ownerA.repos, { campaignId: c.id, idempotencyKey: generateIdempotencyKey("hunter") }))
+          .toMatchObject({ status: "completed" });
+        campaignId = c.id;
+        prospects = await ownerA.repos.listProspects();
+      }
+      const lumen = prospects.find((p) => p.normalizedDomain === "lumen.hunter.example")!;
+      const delta = prospects.find((p) => p.normalizedDomain === "delta.hunter.example")!;
+      const trusted = await ownerA.db.from("evidence").select("*").eq("prospect_id", lumen.id);
+      expect(trusted.data).toHaveLength(2);
+      const [source] = trusted.data!;
+      expect(source.hunter_run_id).not.toBeNull();
+      const runBefore = await ownerA.repos.getRun(source.hunter_run_id!);
+      const payload = args(lumen.id);
+      const noAuth = createAnonDataClient(config);
+      const attemptedStart = {
+        p_organization_id: ownerA.orgId, p_prospect_id: lumen.id, p_idempotency_key: payload.idempotencyKey,
+        p_claim_token: randomUUID(), p_deadline_ms: Date.now() + 9_000, p_expires: Math.floor(Date.now() / 1000) + 30,
+        p_mac: "0".repeat(64),
+      };
+      expect((await ownerA.db.rpc("start_prospect_analysis", attemptedStart)).error?.code).toBe("42501");
+      const validStartProof = signHunterRequest(ownerA.userId, ["analysis-start", ownerA.orgId, lumen.id,
+        attemptedStart.p_claim_token, payload.idempotencyKey, String(attemptedStart.p_deadline_ms)]);
+      expect((await memberA.db.rpc("start_prospect_analysis", { ...attemptedStart, ...validStartProof })).error?.code).toBe("42501");
+      expect((await ownerA.db.rpc("start_prospect_analysis", {
+        ...attemptedStart, ...validStartProof, p_prospect_id: delta.id,
+      })).error?.code).toBe("42501");
+      expect((await noAuth.rpc("start_prospect_analysis", attemptedStart)).error).not.toBeNull();
+      expect((await nomemDb.rpc("start_prospect_analysis", attemptedStart)).error?.code).toBe("42501");
+      await expect(server(ownerB).analyzeProspect(payload)).rejects.toBeInstanceOf(NotFoundError);
+      await expect(commands.analyzeProspect({ ...payload, organizationId: ownerB.orgId })).rejects.toBeInstanceOf(ValidationError);
+      await expect(commands.analyzeProspect({ ...payload, prospectId: "not-a-uuid" })).rejects.toBeInstanceOf(ValidationError);
+      await expect(commands.analyzeProspect({ ...payload, idempotencyKey: " a;--" })).rejects.toBeInstanceOf(ValidationError);
+      expect(research).not.toHaveBeenCalled();
+
+      const before = await ownerA.repos.createRun(ownerA.campaignId, generateIdempotencyKey("analysis-legacy"));
+      try {
+        await expect(commands.analyzeProspect(payload)).rejects.toBeInstanceOf(ConflictError);
+      } finally {
+        await ownerA.repos.transitionRun(before.id, "queued", "running");
+        await ownerA.repos.finalizeRun(before.id, "failed");
+      }
+      const entered = Promise.withResolvers<void>();
+      const unblock = Promise.withResolvers<void>();
+      research.mockImplementationOnce(async (input, signal) => {
+        entered.resolve();
+        await unblock.promise;
+        return originalResearch.call(new FakeResearchProvider(), input, signal);
+      });
+      const pending = commands.analyzeProspect(payload);
+      let result: AnalysisResult;
+      try {
+        await Promise.race([entered.promise, pending]);
+        const replay = await server(memberA).analyzeProspect(payload);
+        expect(replay).toMatchObject({ status: "running", findings: [], score: null, draftId: null, provenance: "synthetic" });
+        expect(await ownerA.db.from("prospect").select("score").eq("id", lumen.id).single())
+          .toMatchObject({ data: { score: null }, error: null });
+        await expect(commands.analyzeProspect(args(delta.id))).rejects.toBeInstanceOf(ConflictError);
+        await expect(server(ownerB).analyzeProspect(args((await ownerB.repos.listProspects())[0].id)))
+          .rejects.toBeInstanceOf(ConflictError);
+        await expect(ownerB.repos.createRun(ownerB.campaignId, generateIdempotencyKey("during-analysis")))
+          .rejects.toBeInstanceOf(ConflictError);
+        if (!sharedHunterFixtures) {
+          await expect(runProspectSearch(ownerA.repos, { campaignId, idempotencyKey: generateIdempotencyKey("during-analysis") }))
+            .rejects.toBeInstanceOf(ConflictError);
+        }
+        await expect(commands.analyzeProspect({ ...payload, prospectId: delta.id })).rejects.toBeInstanceOf(ConflictError);
+        expect(research).toHaveBeenCalledTimes(1);
+      } finally {
+        unblock.resolve();
+        result = await pending;
+      }
+      expect(result).toMatchObject({ prospectId: lumen.id, status: "scored", score: 90,
+        provenance: "synthetic", scoreVersion: "reg50-v1", errorCode: null, draftId: expect.any(String) });
+      expect(result.findings).toHaveLength(2);
+      expect(result.scoreReasons.map((r) => r.points)).toEqual([40, 30, 20]);
+      const evidenceIds = trusted.data!.map((e) => e.id).sort();
+      expect(result.findings.flatMap((f) => f.kind === "fact" ? [f.evidence.id] : []).sort()).toEqual(evidenceIds);
+      expect(await ownerA.repos.getProspect(lumen.id)).toMatchObject({ scoreReasons: result.scoreReasons, scoreProvenance: "synthetic" });
+      expect(await commands.analyzeProspect(payload)).toEqual(result);
+      expect(research).toHaveBeenCalledTimes(1);
+      expect(draftProvider).toHaveBeenCalledTimes(1);
+      expect(await ownerA.repos.getRun(runBefore.id)).toEqual(runBefore);
+      const draftId = result.draftId!;
+      const draft = await ownerA.repos.getAnalysisDraft(draftId);
+      expect(draft).toMatchObject({ status: "pending_review", provenance: "synthetic",
+        body: expect.stringMatching(/^\[BORRADOR SINTÉTICO · NO ENVIAR\]/u) });
+      expect(draft.evidenceIds.sort()).toEqual(evidenceIds);
+      await expect(ownerA.repos.getDraft(draftId)).rejects.toBeInstanceOf(NotFoundError);
+      await expect(ownerB.repos.getAnalysisDraft(draftId)).rejects.toBeInstanceOf(NotFoundError);
+      const legacyDraft = await ownerA.repos.createDraft({
+        prospectId: lumen.id, body: "Borrador legítimo de REG-48 en el mismo prospecto",
+        evidenceIds: [source.id],
+      });
+      expect(await ownerA.repos.getDraft(legacyDraft.id)).toMatchObject({ provenance: null, evidenceIds: [source.id] });
+      await expect(ownerA.repos.getAnalysisDraft(legacyDraft.id)).rejects.toBeInstanceOf(NotFoundError);
+      expect((await ownerA.repos.listDrafts(lumen.id)).map((d) => d.id)).toEqual([legacyDraft.id]);
+      expect((await ownerA.repos.listAnalysisDrafts(lumen.id)).map((d) => d.id)).toEqual([draftId]);
+      await expect(commands.reviewDraft({ draftId: legacyDraft.id, decision: "approved" })).rejects.toBeInstanceOf(NotFoundError);
+      expect((await ownerA.db.rpc("create_draft", {
+        p_prospect_id: lumen.id, p_body: draft.body, p_evidence_ids: [source.id],
+      })).error).not.toBeNull();
+      const directDraft = { organization_id: ownerA.orgId, prospect_id: lumen.id, body: "Borrador legacy de prueba" };
+      const rawLegacy = await ownerA.db.from("draft").insert(directDraft).select("id").single();
+      expect(rawLegacy.error).toBeNull();
+      await expect(ownerA.repos.getAnalysisDraft(rawLegacy.data!.id)).rejects.toBeInstanceOf(NotFoundError);
+      expect((await ownerA.repos.listAnalysisDrafts(lumen.id)).map((d) => d.id)).toEqual([draftId]);
+      expect((await ownerA.db.from("draft").insert({ ...directDraft, provenance: "synthetic" })).error).not.toBeNull();
+      expect((await ownerA.db.from("draft").insert({ ...directDraft, body: ` \n${draft.body}` })).error).not.toBeNull();
+      expect((await ownerA.db.from("draft").update({ provenance: "synthetic" }).eq("id", legacyDraft.id)).error).not.toBeNull();
+      expect((await ownerA.db.from("draft").update({ body: draft.body }).eq("id", legacyDraft.id)).error).not.toBeNull();
+      expect((await ownerA.db.from("official_analysis_draft").delete().eq("id", draftId)).error).not.toBeNull();
+      const legacySource = await ownerA.repos.createEvidence({
+        prospectId: lumen.id, sourceUrl: "https://lumen.hunter.example/fixture/legacy",
+        observedAt: source.observed_at, excerpt: "Nota legítima de REG-48, no acreditada por Hunter",
+        signalKind: "fact", confidence: null,
+      });
+      const legacyLink = {
+        prospect_id: lumen.id, organization_id: ownerA.orgId, evidence_id: legacySource.id,
+      };
+      expect((await ownerA.db.from("draft_evidence").insert({
+        ...legacyLink, draft_id: draftId,
+      })).error).not.toBeNull();
+      expect((await ownerA.db.from("draft_evidence").insert({ ...legacyLink, draft_id: legacyDraft.id })).error).toBeNull();
+      const movedLink = await ownerA.db.from("draft_evidence").update({ draft_id: draftId })
+        .eq("draft_id", legacyDraft.id).eq("evidence_id", legacySource.id).select("draft_id");
+      expect(movedLink.data ?? []).toEqual([]);
+      expect((await ownerA.repos.getDraft(legacyDraft.id)).evidenceIds).toContain(legacySource.id);
+      expect((await ownerA.repos.getAnalysisDraft(draftId)).evidenceIds.sort()).toEqual(evidenceIds);
+      const links = await ownerA.db.from("prospect_analysis_evidence").select("evidence_id").eq("analysis_id", result.analysisId);
+      expect(links.data?.map((row) => row.evidence_id).sort()).toEqual(evidenceIds);
+      expect(await ownerB.db.from("prospect_analysis").select("id").eq("id", result.analysisId))
+        .toMatchObject({ error: null, data: [] });
+      expect(await ownerB.db.from("prospect_analysis_evidence").select("evidence_id").eq("analysis_id", result.analysisId))
+        .toMatchObject({ error: null, data: [] });
+      expect((await noAuth.from("prospect_analysis").select("id")).error).not.toBeNull();
+      expect((await ownerA.db.from("prospect_analysis").delete().eq("id", result.analysisId)).error?.code).toBe("42501");
+      expect(await ownerA.db.from("draft").update({ status: "approved", body: "forged" }).eq("id", draftId).select("id"))
+        .toMatchObject({ data: [] });
+      expect(await ownerA.db.from("draft_evidence").delete().eq("draft_id", draftId).select("draft_id"))
+        .toMatchObject({ data: [] });
+      expect((await ownerA.db.from("prospect").update({ score: 1 }).eq("id", lumen.id)).error?.code).toBe("42501");
+      expect(await ownerA.db.from("evidence").update({ excerpt: "forged" }).eq("id", source.id).select("id"))
+        .toMatchObject({ data: [] });
+      const directReview = await ownerA.db.rpc("review_analysis_draft", {
+        p_organization_id: ownerA.orgId, p_draft_id: draftId, p_decision: "approved",
+        p_mac: attemptedStart.p_mac, p_expires: attemptedStart.p_expires,
+      });
+      expect(directReview.error?.code).toBe("42501");
+      await expect(server(memberA).reviewDraft({ draftId, decision: "approved" })).rejects.toBeInstanceOf(ForbiddenError);
+      await expect(server(ownerB).reviewDraft({ draftId, decision: "approved" })).rejects.toBeInstanceOf(NotFoundError);
+      expect(await commands.reviewDraft({ draftId, decision: "approved" })).toEqual({ draftId, status: "approved", provenance: "synthetic" });
+      await expect(commands.reviewDraft({ draftId, decision: "rejected" })).rejects.toBeInstanceOf(ConflictError);
+      expect(await ownerA.repos.getAnalysisDraft(draftId)).toMatchObject({ status: "approved", body: draft.body });
+
+      // A user may still add REG-48 evidence, but cannot mint Hunter provenance.
+      const planted = {
+        organization_id: ownerA.orgId, prospect_id: delta.id, observed_at: source.observed_at,
+        source_url: "https://delta.hunter.example/fixture/forged",
+        excerpt: "Ficha sintética: buscamos un socio white-label para desarrollo web.", signal_kind: "fact",
+      };
+      expect(["42501", "WRITE_CONFLICT"])
+        .toContain((await ownerA.db.from("evidence").insert({ ...planted, hunter_run_id: runBefore.id })).error?.code);
+      expect((await ownerA.db.from("evidence").insert(planted)).error).toBeNull();
+      const fitArgs = args(delta.id);
+      const fitOnly = await commands.analyzeProspect(fitArgs);
+      expect(fitOnly).toMatchObject({ status: "scored", score: 50, draftId: null });
+      expect(fitOnly.scoreReasons.map(({ signal, points }) => [signal, points])).toEqual([["fit", 30], ["evidence", 20]]);
+      expect(fitOnly.findings).toHaveLength(2);
+      expect(fitOnly.findings[0]).toMatchObject({ kind: "fact", signal: "fit" });
+      const fitSource = (await ownerA.repos.listEvidence(delta.id)).find((e) => e.sourceUrl.endsWith("/agencia"))!;
+      expect(fitOnly.findings[1]).toEqual({
+        kind: "hypothesis", claim: "La agencia podría evaluar un socio externo; no hay intención acreditada.",
+        evidence: { id: fitSource.id, sourceUrl: fitSource.sourceUrl, observedAt: new Date(fitSource.observedAt).toISOString(),
+          quote: fitSource.excerpt },
+      });
+      expect(fitOnly.scoreReasons.every((r) => r.evidenceId === fitSource.id)).toBe(true);
+      expect(await commands.analyzeProspect(fitArgs)).toEqual(fitOnly);
+      const unverified = prospects.find((p) => p.normalizedDomain === "otra-agenciadigital.es")!;
+      expect(await commands.analyzeProspect(args(unverified.id))).toMatchObject({
+        status: "insufficient_evidence", score: null, scoreReasons: [], draftId: null, findings: [],
+      });
+
+      // Neither a fabricated output nor a late adapter can write partially.
+      research.mockResolvedValueOnce(JSON.stringify([["intent", randomUUID()]]));
+      const invalidResearch = await commands.analyzeProspect(args(lumen.id));
+      expect(invalidResearch).toMatchObject({ status: "failed", errorCode: "ANALYSIS_INVALID_OUTPUT", draftId: null });
+      draftProvider.mockResolvedValueOnce("respuesta privada no aprobada".repeat(100));
+      expect(await commands.analyzeProspect(args(lumen.id))).toMatchObject({
+        status: "failed", errorCode: "ANALYSIS_INVALID_OUTPUT", draftId: null,
+      });
+      research.mockRejectedValueOnce(new Error("no exponer excepción del adaptador"));
+      expect(await commands.analyzeProspect(args(lumen.id))).toMatchObject({
+        status: "failed", errorCode: "ANALYSIS_PROVIDER_FAILED", findings: [], draftId: null,
+      });
+      vi.stubEnv("PROSPECT_ANALYSIS_DEADLINE_MS", "1200");
+      draftProvider.mockImplementationOnce(() => new Promise(() => {}));
+      expect(await commands.analyzeProspect(args(lumen.id))).toMatchObject({
+        status: "failed", errorCode: "ANALYSIS_TIMEOUT", draftId: null,
+      });
+      vi.stubEnv("PROSPECT_ANALYSIS_DEADLINE_MS", "9000");
+      expect(await ownerA.repos.getAnalysisDraft(draftId)).toMatchObject({ status: "approved" });
+      expect((await ownerA.repos.listAnalysisDrafts(lumen.id)).map((d) => d.id)).toEqual([draftId]);
+      expect((await ownerA.repos.getProspect(lumen.id)).score).toBe(90);
+
+      const org = ownerA.orgId;
+      const startClaim = (input: ReturnType<typeof args>, token: string, deadline: number) => ownerA.db.rpc("start_prospect_analysis", {
+        p_organization_id: org, p_prospect_id: input.prospectId, p_idempotency_key: input.idempotencyKey,
+        p_claim_token: token, p_deadline_ms: deadline,
+        ...signHunterRequest(ownerA.userId, ["analysis-start", org, input.prospectId, token, input.idempotencyKey, String(deadline)]),
+      }).abortSignal(AbortSignal.timeout(3_000));
+      // A valid MAC must not make incoherent closes persist anything.
+      const invalid = args(lumen.id);
+      const claimToken = randomUUID();
+      const deadline = Date.now() + 4_500;
+      const claim = await startClaim(invalid, claimToken, deadline);
+      expect(claim.error).toBeNull();
+      const invalidId = (claim.data as { result: { analysisId: string } }).result.analysisId;
+      const valid = { findings: result.findings, score: result.score, scoreReasons: result.scoreReasons, body: draft.body };
+      const makeClose = (output: unknown, cutoff: number, code: "ANALYSIS_INVALID_OUTPUT" | null = null) => {
+        const p_payload = JSON.stringify(output);
+        return {
+          p_organization_id: org, p_analysis_id: invalidId, p_claim_token: claimToken,
+          p_payload, p_error_code: code, p_deadline_ms: cutoff,
+          ...signHunterRequest(ownerA.userId, ["analysis-finish", org, invalidId, claimToken, String(cutoff), code ?? "-", p_payload]),
+        };
+      };
+      const directClose = await ownerA.db.rpc("finish_prospect_analysis", { ...makeClose(valid, deadline),
+        p_expires: attemptedStart.p_expires, p_mac: attemptedStart.p_mac });
+      expect(directClose.error?.code).toBe("42501");
+      for (const forged of [
+        { ...valid, score: 91 },
+        { ...valid, score: 70, findings: [], scoreReasons: [] },
+        { ...valid, body: "[BORRADOR SINTÉTICO · NO ENVIAR]\nTexto no derivado de los hechos." },
+        { ...valid, findings: result.findings.map((f) => ({ ...f, claim: "Afirmación que la cita no sustenta" })) },
+        { ...valid, scoreReasons: valid.scoreReasons.map((r) => ({ ...r, evidenceId: legacySource.id })) },
+        { ...valid, findings: [...valid.findings, fitOnly.findings[1]] },
+      ]) {
+        expect((await ownerA.db.rpc("finish_prospect_analysis", makeClose(forged, deadline))).error?.code).toBe("22023");
+      }
+      expect((await ownerA.repos.listAnalysisDrafts(lumen.id)).map((d) => d.id)).toEqual([draftId]);
+      expect(await ownerA.repos.getProspect(lumen.id)).toMatchObject({ score: 90, scoreReasons: result.scoreReasons });
+      expect(await ownerA.db.from("prospect_analysis_evidence").select("evidence_id").eq("analysis_id", invalidId))
+        .toMatchObject({ data: [], error: null });
+      expect(await ownerA.db.from("prospect_analysis").select("status, draft_id, findings, score").eq("id", invalidId).single())
+        .toMatchObject({ data: { status: "running", draft_id: null, findings: [], score: null }, error: null });
+      expect(await ownerA.db.rpc("finish_prospect_analysis", makeClose(null, Date.now() + 2_000, "ANALYSIS_INVALID_OUTPUT")))
+        .toMatchObject({ data: { analysisId: invalidId, status: "failed", errorCode: "ANALYSIS_INVALID_OUTPUT" }, error: null });
+
+      const next = await commands.analyzeProspect(args(lumen.id));
+      expect(await commands.reviewDraft({ draftId: next.draftId, decision: "rejected" })).toMatchObject({ status: "rejected" });
+      // Failed and abandoned claims use the same global daily reservation
+      // path. Replays still work when that capacity is exhausted.
+      const used = await ownerA.db.from("prospect_analysis").select("id");
+      expect(used.error).toBeNull();
+      for (let n = used.data!.length; n < 20; n++) await commands.analyzeProspect(args(delta.id));
+      await expect(server(ownerB).analyzeProspect(args((await ownerB.repos.listProspects())[0].id)))
+        .rejects.toBeInstanceOf(RateLimitedError);
+      expect(await commands.analyzeProspect(payload)).toEqual(result);
+    } finally {
+      research.mockRestore();
+      draftProvider.mockRestore();
+      vi.unstubAllEnvs();
+    }
+  }, 30_000);
 
   describe("contrato de escritura de run y estados", () => {
     it("recorre queued → running → completed y fija marcas de tiempo", async () => {

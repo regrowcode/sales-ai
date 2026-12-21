@@ -57,8 +57,8 @@ export class UnavailableError extends DomainError {
 }
 
 export class RateLimitedError extends DomainError {
-  constructor() {
-    super("RATE_LIMITED", "cuota diaria de búsqueda agotada", 429);
+  constructor(message = "cuota diaria de búsqueda agotada") {
+    super("RATE_LIMITED", message, 429);
   }
 }
 
