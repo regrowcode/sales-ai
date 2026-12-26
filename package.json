@@ -17,7 +17,7 @@
     "test": "vitest run",
     "test:watch": "vitest",
     "test:integration": "node scripts/integration.mjs",
-    "test:integration:db": "vitest run --config vitest.integration.config.mts",
+    "test:integration:db": "node scripts/integration-db.mjs",
     "test:harness": "node --test scripts/lib/*.test.mjs",
     "db:setup": "node scripts/db-harness.mjs setup",
     "db:teardown": "node scripts/db-harness.mjs teardown"
@@ -31,11 +31,17 @@
     "react-dom": "19.3.1"
   },
   "devDependencies": {
+    "@tailwindcss/postcss": "4.3.5",
+    "@testing-library/dom": "10.4.2",
+    "@testing-library/jest-dom": "6.9.1",
+    "@testing-library/react": "16.3.3",
     "@types/node": "24.19.5",
     "@types/react": "19.3.3",
     "@types/react-dom": "19.3.0",
     "eslint": "9.39.5",
     "eslint-config-next": "16.5.1",
+    "jsdom": "31.3.0",
+    "tailwindcss": "4.3.5",
     "typescript": "5.9.3",
     "vitest": "5.1.2"
   }
