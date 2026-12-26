@@ -131,6 +131,18 @@ Sin stack local, `/acceso` renderiza y `/dashboard` muestra su estado de error d
 ## Auth y sesiones: local vs AWS — REG-52
 Documentado exclusivamente a partir de las fuentes oficiales de AWS Amplify: [Local auth and emails](https://docs.aws.amazon.com/amplify/latest/userguide/backend-local-auth.html) y [User sessions](https://docs.aws.amazon.com/amplify/latest/userguide/backend-auth-sessions.html).
 
+### Worker integrado y scheduler apagado (Tramo 1 local)
+- `runCampaignWorker(session, config, { campaignId, idempotencyKey, maxAnalyses? })` (`src/lib/worker/run-campaign-worker.ts`) orquesta de forma síncrona **Hunter → Research/Scoring → Draft** bajo JWT de usuario + RLS (sin `service_role` ni tokens guardados). Reutiliza los fixtures de REG-49/REG-50 con coste externo 0 y sin envío automático.
+- Idempotencia E2E: la clave del worker se propaga a Hunter y se deriva determinísticamente (`wrk-<sha256>`) por `(idempotencyKey, prospectId)` para cada análisis; repetir la misma entrada reproduce los mismos registros sin duplicados. Respeta plazo global (`WORKER_DEADLINE_MS`, máx. 110 s < timeout Lambda 120 s), tope por ejecución (`WORKER_MAX_ANALYSES`, 1–20) y concurrencia única global; ante plazo o cuota agotada conserva el progreso persistido (`status: "partial"`).
+- Logs JSON estructurados por allowlist (`src/lib/worker/logger.ts`): solo IDs opacos, conteos, estados, duración y códigos; sin PII, citas, cuerpos, URLs ni secretos.
+- Adaptador Lambda + definición declarativa EventBridge (`src/lib/worker/lambda-handler.ts`): `DEFAULT_EVENTBRIDGE_SCHEDULE` nace `DISABLED` (`maxConcurrency: 1`, `maximumRetryAttempts: 0`) y `SCHEDULER_ENABLED` está apagado por defecto (`403 SCHEDULER_DISABLED`). En modo AWS (`AMPLIFY_RUNTIME=aws` o Lambda), `resolveRuntimeDataConfig` falla cerrado ante ausencia, HTTP, loopback o clave `hpk_v1.local`.
+- Runbook operativo de AWS, despliegue coordinado, restore integral y gate de revocación `≤ 30 s`: [docs/runbooks/REG-52-aws-release.md](docs/runbooks/REG-52-aws-release.md).
+
+```bash
+pnpm exec vitest run src/lib/worker              # unitarios del worker/handler/logger/config
+pnpm test:integration:db -- worker               # fixture E2E completo contra stack local aislado
+```
+
 - **Sesión ≠ JWT.** El sign-in crea una **sesión** (7 días por defecto; configurable en `backend.auth.session.expiresIn`, 300–31536000 s, extendida con el uso como máximo una vez al día según `updateAge`). El SDK canjea la sesión por un **JWT de 15 min** para las llamadas a la Data API y lo renueva desde la misma cuando expira; la app no guarda ningún refresh token (el backend no emite: se pide otro con `auth.token()`).
 - **Revocación oficial de sesión**: `auth.revokeSessions()` (todas, incluida la actual), `auth.revokeSession({ token })` y `auth.revokeOtherSessions()` desde el SDK; `revokeUserSessions` desde código de servidor. El cambio de contraseña también cierra sesiones, pero no sustituye a la revocación explícita.
 - **Diferencia crítica local vs AWS**: tras sign-out o revocación, en el backend **local** el JWT ya emitido **sigue autorizando hasta su propia expiración (15 min)**; en un backend **desplegado**, el mismo token recibe `401 invalid_credential` en ≤30 s. Un JWT expirado produce un error distinto («bearer token is not valid for this backend»). Por eso una prueba local de revocación debe verificar la **sesión** (con `refetch`/`auth.token()`, que ya no emite), nunca confundir el JWT previo con la sesión: la denegación del JWT previo solo llega con su expiración real.
