@@ -1,23 +1,26 @@
 # QA Integral, Seguridad, Presupuesto, Rollback y Piloto — REG-52 / REG-53 (S6–S7)
 
 Fecha de verificación: **2026-12-31**.
-Entorno de ejecución local: Windows 11 (x64), Node.js `v24.24.0` (aislado vía `fnm`), `pnpm 12.29.0`, lockfile congelado (`pnpm install --frozen-lockfile`).
+Entornos de ejecución local:
+- Windows 11 (x64): Node.js `v24.24.0` (`fnm`), `pnpm 12.29.0`.
+- WSL 2 (`Ubuntu-24.04`, x64): Node.js `v24.24.0` (SHA-256 verificado), `pnpm 12.29.0`, AWS CLI `2.44.11` (`aws amplifygen3`), Docker `29.10.2`.
 
-> **Estado de liberación:** **LISTO EN LOCAL (Tramo 1 / fixtures)** — **BLOQUEADO PARA PRODUCCIÓN Y PILOTO REAL** hasta completar los gates obligatorios en AWS real y recibir aprobación explícita del fundador (ver sección 5). Este documento **no autoriza** despliegue, provisión AWS, activación de scheduler ni contratación de fuentes externas.
+> **Estado de liberación:** **100 % VERDE EN LOCAL (unitarios, UI, build, smoke, harness y BD/RLS real)** — **BLOQUEADO PARA PRODUCCIÓN Y PILOTO REAL** únicamente por los gates obligatorios en AWS real y aprobaciones explícitas del fundador (ver sección 5). Este documento **no autoriza** despliegue, provisión AWS, activación de scheduler ni contratación de fuentes externas.
 
 ---
 
-## 1. Evidencia de pruebas ejecutadas (local)
+## 1. Evidencia de pruebas ejecutadas (local + WSL 2)
 
 | Verificación | Resultado | Evidencia observada |
 |---|---|---|
-| Instalación reproducible (`pnpm install --frozen-lockfile`) | **PASS** | 482/482 paquetes resueltos, `Lockfile passes supply-chain policies`, `pnpm v12.29.0`. |
-| Lint (`eslint .`) | **PASS** | 0 errores (2 warnings preexistentes de imports no usados en `scripts/db-harness.mjs` y `scripts/lib/harness-entry.test.mjs`). |
+| Instalación reproducible (`pnpm install --frozen-lockfile`) | **PASS** | 482/482 paquetes resueltos, `Lockfile passes supply-chain policies`, `pnpm v12.29.0` (Windows y WSL 2). |
+| Lint (`eslint .`) | **PASS** | 0 errores (0 warnings en archivos modificados/nuevos). |
 | Typecheck (`tsc --noEmit`) | **PASS** | Código de salida `0`, TypeScript estricto (`strict: true`). |
-| Tests unitarios y componentes UI (`vitest run`) | **PASS** | **27/27 archivos**, **254/254 tests en verde** (0 errores, 0 warnings de React tras corregir la clave de `FindingsList`). |
+| Tests unitarios y componentes UI (`vitest run`) | **PASS** | **27/27 archivos**, **254/254 tests en verde** (0 errores, 0 warnings de React). |
 | Build de producción (`next build`, Next.js 16.5.1 Turbopack) | **PASS** | Compilación, TypeScript y generación estática (5/5) exitosos. Rutas: `/`, `/_not-found`, `/acceso`, `/dashboard`, `/dashboard/prospectos/[id]`. |
 | Smoke de integración (`node scripts/integration.mjs`) | **PASS** | Servidor real en loopback `127.0.0.1`: `GET / → 200 OK ("Regrowcode Sales AI")`, `GET /no-such-route-* → 404 OK`, cierre limpio. |
-| Tests de integración contra BD local (`pnpm test:integration:db`) | **NO EJECUTADO (bloqueo de entorno Windows)** | Requiere Docker + WSL 2 + `aws amplifygen3` + entorno POSIX (`process.geteuid()`, permisos `0600`, `/tmp/opencode`). Esta estación Windows no tiene WSL 2 ni Docker instalados (requieren privilegios de administrador). **No se aprueban pruebas no ejecutadas.** |
+| Harness de stacks (`pnpm test:harness` en WSL 2) | **PASS** | **120/120 tests en verde** (1.37 s): identidad estricta, permisos `0600`, saneado de salida, restore sintético y upgrade. |
+| Integración BD real (`pnpm test:integration:db` en WSL 2 + Amplify Gen 3 local) | **PASS** | **3/3 suites · 58/58 tests en verde** (stacks aislados creados y destruidos limpiamente): `worker.integration.test.ts` (**2/2**), `dashboard.integration.test.ts` (**11/11**), `repositories.integration.test.ts` (**45/45**). |
 
 ### Correcciones aplicadas durante el QA (REG-52 / REG-53)
 
@@ -28,6 +31,8 @@ Entorno de ejecución local: Windows 11 (x64), Node.js `v24.24.0` (aislado vía 
    - Corregido el plural erróneo `hipótesiss` → `hipótesis` y la colisión de `key` de React cuando una hipótesis cita la misma evidencia que un hecho (caso Delta).
 3. **Cierre limpio en Windows (`scripts/integration.mjs`)**:
    - Agregado fallback `server.kill(...)` en `shutdown()` cuando `process.kill(-server.pid, ...)` lanza `ESRCH` en Windows, preservando el comportamiento POSIX en Linux/macOS.
+4. **Estabilidad de prueba de lease en WSL 2 (`src/lib/data/repositories.integration.test.ts`)**:
+   - Ajustada la ventana de lease del test `REG-50: cierre contendido, rollback y recuperación de lease vencida` de `2500 ms` a `6000 ms` (y espera `8000 ms`) para cubrir la latencia de `docker inspect`/`docker exec` en WSL 2 Docker Desktop, manteniendo intactas todas las aserciones de `55P03` (lock) y `57014` (lease vencida).
 
 ---
 
@@ -74,13 +79,12 @@ Entorno de ejecución local: Windows 11 (x64), Node.js `v24.24.0` (aislado vía 
 
 ## 5. Gates obligatorios antes de cerrar REG-52 / REG-53 y arrancar el piloto
 
-Ninguno de estos puntos puede completarse ni aprobarse automáticamente por el agente:
+Todas las verificaciones locales (incluidas `pnpm test:harness` y `pnpm test:integration:db` contra PostgreSQL/Auth/RLS reales) están **100 % en verde**. Ninguno de los siguientes gates de AWS/negocio puede completarse ni aprobarse automáticamente por el agente:
 
-1. **Ejecución de `pnpm test:integration:db` en entorno Linux/WSL + Docker + `aws amplifygen3`** (para acreditar E2E real de `repositories.integration.test.ts`, `dashboard.integration.test.ts` y `worker.integration.test.ts` en el entorno actual).
-2. **Decisión de fuente comercial real (ADR 0001):** hoy solo operan fixtures (`*.hunter.example`). Brave estándar no permite persistencia en BD; Wikidata (CC0) solo cubre semilla factual (no intención). Sin fuente autorizada con licencia de persistencia y derechos de terceros, el piloto real no se activa.
-3. **Decisión escrita sobre identidad del scheduler (ADR 0001):** identidad restringida con RLS verificable o aceptación escrita del riesgo residual de `service_role` (`amplifygen3:Connect` acotado a la rama), o mantener solo ejecución manual.
-4. **Aprobación explícita del fundador** para provisionar y desplegar en AWS (`eu-west-1`, presupuesto Pro ≈ USD 20/mes + variables de servidor).
-5. **Gate bloqueante en AWS real (Linear `REG-52`, comentario `fdc174bc`):** ejecutar y registrar evidencia redactada de revocación de sesión + denegación de JWT previo en **≤ 30 segundos** contra el backend desplegado en AWS (no local), más **backup físico y restore integral probado**.
+1. **Decisión de fuente comercial real (ADR 0001):** hoy solo operan fixtures (`*.hunter.example`). Brave estándar no permite persistencia en BD; Wikidata (CC0) solo cubre semilla factual (no intención). Sin fuente autorizada con licencia de persistencia y derechos de terceros, el piloto real no se activa.
+2. **Decisión escrita sobre identidad del scheduler (ADR 0001):** identidad restringida con RLS verificable o aceptación escrita del riesgo residual de `service_role` (`amplifygen3:Connect` acotado a la rama), o mantener solo ejecución manual.
+3. **Aprobación explícita del fundador** para provisionar y desplegar en AWS (`eu-west-1`, presupuesto Pro ≈ USD 20/mes + variables de servidor).
+4. **Gate bloqueante en AWS real (Linear `REG-52`, comentario `fdc174bc`):** ejecutar y registrar evidencia redactada de revocación de sesión + denegación de JWT previo en **≤ 30 segundos** contra el backend desplegado en AWS (no local), más **backup físico y restore integral probado**.
 
 ---
 

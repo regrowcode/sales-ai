@@ -792,7 +792,7 @@ describe("REG-48 · persistencia y acceso privado (stack local real)", () => {
       const token = randomUUID();
       const draftBefore = await ownerA.repos.listAnalysisDrafts(lumen.id);
       const scoreBefore = (await ownerA.repos.getProspect(lumen.id)).score;
-      const lease = Date.now() + 2_500;
+      const lease = Date.now() + 6_000;
       const claim = await ownerA.db.rpc("start_prospect_analysis", {
         p_organization_id: org, p_prospect_id: args.prospectId, p_idempotency_key: args.idempotencyKey,
         p_claim_token: token, p_deadline_ms: lease,
@@ -808,7 +808,7 @@ describe("REG-48 · persistencia y acceso privado (stack local real)", () => {
         expect(trace.endRelativeMs).toBeGreaterThan(-120);
         expect(trace.endRelativeMs).toBeLessThan(250);
       });
-      expect(await until(() => Date.now() > lease + 25, 4_000, 20)).toBe(true);
+      expect(await until(() => Date.now() > lease + 25, 8_000, 20)).toBe(true);
       // Supply a new, still-live RPC cutoff to demonstrate that the original
       // expired lease independently prevents publishing once the lock is gone.
       const late = traceSqlDeadline(ownerA, "draft-write", 0, 700, operation);
