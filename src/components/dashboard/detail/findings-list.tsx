@@ -86,7 +86,6 @@ export function FindingsList({
         <h2 className="text-[14px] font-semibold text-content-primary md:text-[15px]">Hallazgos</h2>
         <p className="text-[11px] text-content-muted md:text-[12px]">
           {facts.length} hecho{facts.length === 1 ? "" : "s"} · {hypotheses.length} hipótesis
-          {hypotheses.length === 1 ? "" : "s"}
         </p>
       </div>
       <p className="mb-3 text-[11px] leading-relaxed text-content-muted md:mb-5 md:text-[12px]">
@@ -111,7 +110,10 @@ export function FindingsList({
             const fact = finding.kind === "fact";
             const confidence = confidenceById.get(finding.evidence.id) ?? null;
             return (
-              <article key={finding.evidence.id} aria-label={`Hallazgo ${index + 1}`}>
+              <article
+                key={`${finding.kind}-${fact ? finding.signal : "hyp"}-${finding.evidence.id}-${index}`}
+                aria-label={`Hallazgo ${index + 1}`}
+              >
                 <div className="flex flex-wrap items-center gap-2">
                   <FindingKindBadge kind={finding.kind} />
                   <span className="rounded-md border border-line bg-elevated px-2 py-0.5 text-[10px] font-medium text-content-secondary md:text-[11px]">

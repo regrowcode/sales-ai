@@ -121,13 +121,21 @@ function shutdown(server) {
     try {
       process.kill(-server.pid, "SIGTERM");
     } catch {
-      // el grupo de procesos ya no existe
+      try {
+        server.kill("SIGTERM");
+      } catch {
+        // el proceso ya terminó
+      }
     }
     const timer = setTimeout(() => {
       try {
         process.kill(-server.pid, "SIGKILL");
       } catch {
-        // ya terminó
+        try {
+          server.kill("SIGKILL");
+        } catch {
+          // ya terminó
+        }
       }
       resolve();
     }, SHUTDOWN_TIMEOUT_MS);

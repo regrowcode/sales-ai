@@ -9,7 +9,7 @@ Antes de cualquier despliegue en AWS (`eu-west-1` Irlanda, según [ADR 0001](../
 1. Confirmar en la cuenta AWS real que Amplify Gen 3 (Auth + PostgreSQL + Data API + SSR Next.js 16.5.1 en Node 24) está disponible en `eu-west-1`.
 2. Configurar las variables de servidor (sin secretos en el repo ni `NEXT_PUBLIC_*`):
    - `AMPLIFY_RUNTIME=aws`
-   - `AMPLIFY_BACKEND_URL=https://<branch-endpoint>` (HTTPS obligatorio, no loopback; `resolveRuntimeDataConfig` falla cerrado si falta o apunta a loopback).
+   - `AMPLIFY_BACKEND_URL=https://<branch-endpoint>` (HTTPS obligatorio, no loopback; `resolveRuntimeDataConfig` falla cerrado si falta o apunta a loopback, tanto en el worker como en el dashboard SSR/Server Actions vía `dataConfig()`).
    - `AMPLIFY_BACKEND_PUBLISHABLE_KEY=<clave-publicable-del-branch>` (nunca `hpk_v1.local`).
    - `HUNTER_RPC_KEY=<64-hex-32-bytes>` (solo en secretos de servidor; provisionar exactamente los mismos 32 bytes en la fila única `hunter_private.authority.mac_key` por canal administrativo sin registrar valores).
    - `PROSPECT_ANALYSIS_DEADLINE_MS=3000` (50–10000 ms).

@@ -14,7 +14,13 @@
 import { cookies } from "next/headers";
 import { redirect } from "next/navigation";
 import { resolveOrganization, type SessionInfo } from "@/lib/auth/session";
-import { createUserDataClient, localConfig, type DataClient, type DataClientConfig } from "@/lib/data/client";
+import {
+  createUserDataClient,
+  resolveRuntimeDataConfig,
+  type DataClient,
+  type DataClientConfig,
+  type EnvMap,
+} from "@/lib/data/client";
 import { Repositories } from "@/lib/data/repositories";
 import { SESSION_COOKIE, SessionRequiredError, decodeSessionClaims } from "./core";
 import type { MemberRole, ViewerSummary } from "./types";
@@ -30,9 +36,9 @@ export interface Viewer {
   readonly db: DataClient;
 }
 
-/** Configuración de la Data API (envs del stack; ver .env.example). */
-export function dataConfig(): DataClientConfig {
-  return localConfig();
+/** Configuración de la Data API (fail-closed en AWS; loopback en local). */
+export function dataConfig(env?: EnvMap): DataClientConfig {
+  return resolveRuntimeDataConfig(env);
 }
 
 /**

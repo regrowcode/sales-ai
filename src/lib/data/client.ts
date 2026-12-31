@@ -12,6 +12,7 @@
 
 import { createClient, type BackendClient } from "@aws-amplifygen3/backend-client-js";
 import type { Database, Json } from "./database.types";
+import { UnavailableError } from "./errors";
 
 // Additive RPCs and read models. Private leases/claims are not app-facing.
 type AppDatabase = Database & {
@@ -125,4 +126,47 @@ export function localConfig(
     local: true,
     ...overrides,
   };
+}
+
+export type EnvMap = Readonly<Record<string, string | undefined>>;
+
+/** Detecta si el proceso corre en modo AWS (Lambda o configuración explícita). */
+export function isAwsRuntime(env: EnvMap = process.env): boolean {
+  return env.AMPLIFY_RUNTIME === "aws" || Boolean(env.AWS_LAMBDA_FUNCTION_NAME);
+}
+
+/**
+ * Resuelve la configuración de Data API (fail-closed en AWS):
+ * - En AWS (`AMPLIFY_RUNTIME=aws` o Lambda): exige URL HTTPS no loopback y
+ *   clave publicable explícita (nunca `hpk_v1.local`). Falla cerrado si falta.
+ * - En local: permite el stack local por defecto (loopback).
+ */
+export function resolveRuntimeDataConfig(env: EnvMap = process.env): DataClientConfig {
+  const url = env.AMPLIFY_BACKEND_URL?.trim();
+  const publishableKey = env.AMPLIFY_BACKEND_PUBLISHABLE_KEY?.trim();
+
+  if (isAwsRuntime(env)) {
+    if (!url || !publishableKey) {
+      throw new UnavailableError("configuración AWS del backend incompleta");
+    }
+    let parsed: URL;
+    try {
+      parsed = new URL(url);
+    } catch {
+      throw new UnavailableError("AMPLIFY_BACKEND_URL inválida");
+    }
+    if (parsed.protocol !== "https:" || isLoopbackUrl(url)) {
+      throw new UnavailableError("AMPLIFY_BACKEND_URL debe ser HTTPS y no loopback en AWS");
+    }
+    if (publishableKey === "hpk_v1.local" || publishableKey.length < 8) {
+      throw new UnavailableError("AMPLIFY_BACKEND_PUBLISHABLE_KEY inválida para AWS");
+    }
+    return { url, publishableKey, local: false };
+  }
+
+  return localConfig({
+    ...(url ? { url } : {}),
+    ...(publishableKey ? { publishableKey } : {}),
+    local: url ? isLoopbackUrl(url) : true,
+  });
 }
